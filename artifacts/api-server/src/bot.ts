@@ -59,7 +59,9 @@ interface EventLog {
   timestamp: string;
   host: string;
   eventType: string;
-  attendees: string;
+  attendees: string;       // raw text as entered
+  attendeeList: string[];  // parsed individual names (lowercase, trimmed)
+  attendeeCount: number;
   feedback: string;
   submittedBy: string;
 }
@@ -471,7 +473,7 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
             .setStyle(TextInputStyle.Short).setRequired(true),
         ),
         new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
-          new TextInputBuilder().setCustomId("attendees").setLabel("Attendees").setStyle(TextInputStyle.Short).setRequired(true),
+          new TextInputBuilder().setCustomId("attendees").setLabel("Attendees (comma-separated names)").setStyle(TextInputStyle.Short).setRequired(true).setPlaceholder("Alpha, Bravo, Charlie"),
         ),
         new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
           new TextInputBuilder().setCustomId("feedback").setLabel("Feedback").setStyle(TextInputStyle.Paragraph).setRequired(true),
@@ -488,7 +490,8 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
         const recent = logs.slice(-count).reverse();
         const lines = recent.map((l) => {
           const date = new Date(l.timestamp).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
-          return `**${date}** — **${l.eventType}** hosted by **${l.host}**\nAttendees: ${l.attendees}\nFeedback: ${l.feedback}`;
+          const count = l.attendeeCount ?? (l.attendeeList?.length ?? 0);
+          return `**${date}** — **${l.eventType}** hosted by **${l.host}** · ${count} attendee${count !== 1 ? "s" : ""}\nAttendees: ${l.attendees}\nFeedback: ${l.feedback}`;
         });
         await interaction.reply({ content: `**Last ${recent.length} event log(s):**\n\n${lines.join("\n\n")}`, ephemeral: true });
       }
@@ -498,18 +501,51 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
       if (logs.length === 0) {
         await interaction.reply({ content: "No event logs yet.", ephemeral: true });
       } else {
-        const counts: Record<string, number> = {};
+        // Event type counts
+        const typeCounts: Record<string, number> = {};
+        // Host stats: events hosted + total attendees brought
+        const hostEvents: Record<string, number> = {};
+        const hostAttendees: Record<string, number> = {};
+        // Attendee counts (normalised to lowercase for dedup)
+        const attendeeCounts: Record<string, number> = {};
+
         for (const l of logs) {
           const type = l.eventType.toUpperCase();
-          counts[type] = (counts[type] ?? 0) + 1;
+          typeCounts[type] = (typeCounts[type] ?? 0) + 1;
+
+          const host = l.host.trim();
+          hostEvents[host]    = (hostEvents[host] ?? 0) + 1;
+          hostAttendees[host] = (hostAttendees[host] ?? 0) + (l.attendeeCount ?? 0);
+
+          for (const a of (l.attendeeList ?? [])) {
+            attendeeCounts[a] = (attendeeCounts[a] ?? 0) + 1;
+          }
         }
-        const lines = Object.entries(counts)
+
+        const totalAttendees = logs.reduce((s, l) => s + (l.attendeeCount ?? 0), 0);
+
+        const typeLines = Object.entries(typeCounts)
           .sort((a, b) => b[1] - a[1])
-          .map(([type, n]) => `**${type}**: ${n}`);
-        await interaction.reply({
-          content: `**Event stats (${logs.length} total):**\n${lines.join("\n")}`,
-          ephemeral: true,
-        });
+          .map(([t, n]) => `  **${t}**: ${n}`);
+
+        const hostLines = Object.entries(hostEvents)
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 10)
+          .map(([h, n]) => `  **${h}**: ${n} event${n !== 1 ? "s" : ""} · ${hostAttendees[h]} attendee${hostAttendees[h] !== 1 ? "s" : ""}`);
+
+        const attendeeLines = Object.entries(attendeeCounts)
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 10)
+          .map(([a, n]) => `  **${a}**: ${n} event${n !== 1 ? "s" : ""} attended`);
+
+        const parts: string[] = [
+          `**📊 Event Stats — ${logs.length} total · ${totalAttendees} total attendees**`,
+          `\n**By type:**\n${typeLines.join("\n")}`,
+          `\n**Top hosts:**\n${hostLines.length ? hostLines.join("\n") : "  None yet"}`,
+          `\n**Top attendees:**\n${attendeeLines.length ? attendeeLines.join("\n") : "  None yet"}`,
+        ];
+
+        await interaction.reply({ content: parts.join("\n"), ephemeral: true });
       }
 
     // ── Purge ──
@@ -611,10 +647,15 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
       await interaction.editReply("✅ Announcement sent to all channels!");
 
     } else if (interaction.customId === "log_modal") {
-      const host      = interaction.fields.getTextInputValue("host");
-      const eventType = interaction.fields.getTextInputValue("event_type").toUpperCase();
+      const host      = interaction.fields.getTextInputValue("host").trim();
+      const eventType = interaction.fields.getTextInputValue("event_type").toUpperCase().trim();
       const attendees = interaction.fields.getTextInputValue("attendees");
       const feedback  = interaction.fields.getTextInputValue("feedback");
+
+      const attendeeList = attendees
+        .split(",")
+        .map((a) => a.trim())
+        .filter((a) => a.length > 0);
 
       const entry: EventLog = {
         id: Date.now().toString(),
@@ -622,6 +663,8 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
         host,
         eventType,
         attendees,
+        attendeeList,
+        attendeeCount: attendeeList.length,
         feedback,
         submittedBy: interaction.user.tag,
       };

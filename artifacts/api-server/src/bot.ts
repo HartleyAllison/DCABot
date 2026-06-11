@@ -18,15 +18,32 @@ import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { resolve } from "node:path";
 
 const token = process.env["DISCORD_BOT_TOKEN"];
+if (!token) throw new Error("DISCORD_BOT_TOKEN environment variable is required.");
 
-if (!token) {
-  throw new Error("DISCORD_BOT_TOKEN environment variable is required.");
+// ─── File paths ───────────────────────────────────────────────────────────────
+const MESSAGE_FILE   = resolve("./scheduled-message.txt");
+const CHANNELS_FILE  = resolve("./scheduled-channels.json");
+const CONFIG_FILE    = resolve("./bot-config.json");
+const LOGS_FILE      = resolve("./event-logs.json");
+
+// ─── Types ────────────────────────────────────────────────────────────────────
+interface BotConfig {
+  paused: boolean;
+  scheduledTimes: string[];           // HH:MM UTC — if empty, use 6hr interval
+  lastPostedDates: Record<string, string>; // "HH:MM" → "YYYY-MM-DD"
 }
 
-const SCHEDULE_INTERVAL_MS = 6 * 60 * 60 * 1000;
-const MESSAGE_FILE = resolve("./scheduled-message.txt");
-const CHANNELS_FILE = resolve("./scheduled-channels.json");
+interface EventLog {
+  id: string;
+  timestamp: string;
+  host: string;
+  eventType: string;
+  attendees: string;
+  feedback: string;
+  submittedBy: string;
+}
 
+// ─── Defaults ─────────────────────────────────────────────────────────────────
 const DEFAULT_MESSAGE = `Upon finishing an event, insert the log as shown:
 
 **Host**: Your Code-Name
@@ -36,88 +53,100 @@ const DEFAULT_MESSAGE = `Upon finishing an event, insert the log as shown:
 
 || <@&1514024607001084107> ||`;
 
-const DEFAULT_CHANNELS = ["1513658932705628383"];
+const DEFAULT_CHANNELS: string[] = ["1513658932705628383"];
+const DEFAULT_CONFIG: BotConfig = { paused: false, scheduledTimes: [], lastPostedDates: {} };
 
+// ─── Persistence helpers ──────────────────────────────────────────────────────
 function loadMessage(): string {
-  if (existsSync(MESSAGE_FILE)) {
-    return readFileSync(MESSAGE_FILE, "utf-8");
-  }
+  if (existsSync(MESSAGE_FILE)) return readFileSync(MESSAGE_FILE, "utf-8");
   saveMessage(DEFAULT_MESSAGE);
   return DEFAULT_MESSAGE;
 }
-
-function saveMessage(text: string): void {
-  writeFileSync(MESSAGE_FILE, text, "utf-8");
-}
+function saveMessage(text: string) { writeFileSync(MESSAGE_FILE, text, "utf-8"); }
 
 function loadChannels(): string[] {
-  if (existsSync(CHANNELS_FILE)) {
-    return JSON.parse(readFileSync(CHANNELS_FILE, "utf-8")) as string[];
-  }
+  if (existsSync(CHANNELS_FILE)) return JSON.parse(readFileSync(CHANNELS_FILE, "utf-8"));
   saveChannels(DEFAULT_CHANNELS);
   return DEFAULT_CHANNELS;
 }
+function saveChannels(ids: string[]) { writeFileSync(CHANNELS_FILE, JSON.stringify(ids), "utf-8"); }
 
-function saveChannels(ids: string[]): void {
-  writeFileSync(CHANNELS_FILE, JSON.stringify(ids), "utf-8");
+function loadConfig(): BotConfig {
+  if (existsSync(CONFIG_FILE)) return { ...DEFAULT_CONFIG, ...JSON.parse(readFileSync(CONFIG_FILE, "utf-8")) };
+  saveConfig(DEFAULT_CONFIG);
+  return DEFAULT_CONFIG;
+}
+function saveConfig(cfg: BotConfig) { writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2), "utf-8"); }
+
+function loadLogs(): EventLog[] {
+  if (existsSync(LOGS_FILE)) return JSON.parse(readFileSync(LOGS_FILE, "utf-8"));
+  return [];
+}
+function saveLogs(logs: EventLog[]) { writeFileSync(LOGS_FILE, JSON.stringify(logs, null, 2), "utf-8"); }
+
+function appendLog(entry: EventLog) {
+  const logs = loadLogs();
+  logs.push(entry);
+  saveLogs(logs);
 }
 
-const commands = [
-  new SlashCommandBuilder()
-    .setName("hello")
-    .setDescription("Say hi to the bot!"),
-  new SlashCommandBuilder()
-    .setName("ping")
-    .setDescription("Check the bot's response time"),
-  new SlashCommandBuilder()
-    .setName("help")
-    .setDescription("Show available commands"),
-  new SlashCommandBuilder()
-    .setName("setmessage")
-    .setDescription("Edit the message the bot posts every 6 hours"),
-  new SlashCommandBuilder()
-    .setName("previewmessage")
-    .setDescription("Preview the current scheduled message"),
-  new SlashCommandBuilder()
-    .setName("postnow")
-    .setDescription("Immediately post the scheduled message to all channels"),
-  new SlashCommandBuilder()
-    .setName("addchannel")
-    .setDescription("Add a channel to the scheduled post list")
-    .addChannelOption((opt) =>
-      opt
-        .setName("channel")
-        .setDescription("The channel to add")
-        .setRequired(true),
-    ),
-  new SlashCommandBuilder()
-    .setName("removechannel")
-    .setDescription("Remove a channel from the scheduled post list")
-    .addChannelOption((opt) =>
-      opt
-        .setName("channel")
-        .setDescription("The channel to remove")
-        .setRequired(true),
-    ),
-  new SlashCommandBuilder()
-    .setName("listchannels")
-    .setDescription("List all channels the bot posts to"),
-].map((cmd) => cmd.toJSON());
+// ─── Scheduler ────────────────────────────────────────────────────────────────
+const INTERVAL_MS = 6 * 60 * 60 * 1000;
+let intervalTimer: ReturnType<typeof setInterval> | null = null;
 
-const client = new Client({
-  intents: [GatewayIntentBits.Guilds],
-});
+function todayUTC(): string {
+  return new Date().toISOString().slice(0, 10); // "YYYY-MM-DD"
+}
 
+function currentTimeUTC(): string {
+  const now = new Date();
+  const hh = String(now.getUTCHours()).padStart(2, "0");
+  const mm = String(now.getUTCMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+function startScheduler(): void {
+  if (intervalTimer) clearInterval(intervalTimer);
+
+  const cfg = loadConfig();
+
+  if (cfg.scheduledTimes.length > 0) {
+    // Minute-by-minute check against configured times
+    intervalTimer = setInterval(async () => {
+      const config = loadConfig();
+      if (config.paused) return;
+      const now = currentTimeUTC();
+      const today = todayUTC();
+      if (config.scheduledTimes.includes(now) && config.lastPostedDates[now] !== today) {
+        config.lastPostedDates[now] = today;
+        saveConfig(config);
+        await postScheduledMessage().catch((err) =>
+          logger.error({ err }, "Unhandled error in scheduled post"),
+        );
+      }
+    }, 60_000);
+    logger.info({ times: cfg.scheduledTimes }, "Scheduler running on fixed times (UTC)");
+  } else {
+    // Fall back to 6-hour interval
+    intervalTimer = setInterval(async () => {
+      const config = loadConfig();
+      if (config.paused) return;
+      await postScheduledMessage().catch((err) =>
+        logger.error({ err }, "Unhandled error in scheduled post"),
+      );
+    }, INTERVAL_MS);
+    logger.info("Scheduler running on 6-hour interval");
+  }
+}
+
+// ─── Post helpers ─────────────────────────────────────────────────────────────
 async function postScheduledMessage(): Promise<void> {
   const message = loadMessage();
   const channelIds = loadChannels();
   for (const channelId of channelIds) {
     try {
       const channel = await client.channels.fetch(channelId);
-      if (!channel || !channel.isTextBased()) {
-        logger.warn({ channelId }, "Channel not found or not text-based");
-        continue;
-      }
+      if (!channel?.isTextBased()) { logger.warn({ channelId }, "Not a text channel"); continue; }
       await (channel as TextChannel).send(message);
       logger.info({ channelId }, "Posted scheduled message");
     } catch (err) {
@@ -126,9 +155,68 @@ async function postScheduledMessage(): Promise<void> {
   }
 }
 
+async function postToChannels(content: string): Promise<void> {
+  const channelIds = loadChannels();
+  for (const channelId of channelIds) {
+    try {
+      const channel = await client.channels.fetch(channelId);
+      if (!channel?.isTextBased()) continue;
+      await (channel as TextChannel).send(content);
+    } catch (err) {
+      logger.error({ err, channelId }, "Failed to post to channel");
+    }
+  }
+}
+
+// ─── Slash command definitions ────────────────────────────────────────────────
+const commands = [
+  new SlashCommandBuilder().setName("hello").setDescription("Say hi to the bot!"),
+  new SlashCommandBuilder().setName("ping").setDescription("Check the bot's response time"),
+  new SlashCommandBuilder().setName("help").setDescription("Show available commands"),
+
+  // Scheduling
+  new SlashCommandBuilder().setName("setmessage").setDescription("Edit the message posted on schedule"),
+  new SlashCommandBuilder().setName("previewmessage").setDescription("Preview the current scheduled message"),
+  new SlashCommandBuilder().setName("postnow").setDescription("Post the scheduled message immediately"),
+  new SlashCommandBuilder().setName("pause").setDescription("Pause all scheduled posts"),
+  new SlashCommandBuilder().setName("resume").setDescription("Resume scheduled posts"),
+  new SlashCommandBuilder()
+    .setName("settime")
+    .setDescription("Set fixed daily post times in UTC (e.g. 09:00,21:00) — leave blank to use 6hr interval")
+    .addStringOption((opt) =>
+      opt.setName("times").setDescription("Comma-separated HH:MM UTC times, or 'clear' to reset").setRequired(true),
+    ),
+
+  // Channels
+  new SlashCommandBuilder()
+    .setName("addchannel")
+    .setDescription("Add a channel to the scheduled post list")
+    .addChannelOption((opt) => opt.setName("channel").setDescription("Channel to add").setRequired(true)),
+  new SlashCommandBuilder()
+    .setName("removechannel")
+    .setDescription("Remove a channel from the scheduled post list")
+    .addChannelOption((opt) => opt.setName("channel").setDescription("Channel to remove").setRequired(true)),
+  new SlashCommandBuilder().setName("listchannels").setDescription("List all channels the bot posts to"),
+
+  // Event logs
+  new SlashCommandBuilder().setName("log").setDescription("Submit an event log"),
+  new SlashCommandBuilder()
+    .setName("loghistory")
+    .setDescription("Show recent event logs")
+    .addIntegerOption((opt) =>
+      opt.setName("count").setDescription("How many to show (default 5, max 10)").setRequired(false),
+    ),
+  new SlashCommandBuilder().setName("stats").setDescription("Show event counts by type"),
+
+  // Announce
+  new SlashCommandBuilder().setName("announce").setDescription("Send a one-off message to all configured channels"),
+].map((cmd) => cmd.toJSON());
+
+// ─── Client ───────────────────────────────────────────────────────────────────
+const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+
 client.once(Events.ClientReady, async (c) => {
   logger.info({ tag: c.user.tag }, "Discord bot is online!");
-
   const rest = new REST({ version: "10" }).setToken(token!);
   try {
     await rest.put(Routes.applicationCommands(c.user.id), { body: commands });
@@ -137,124 +225,250 @@ client.once(Events.ClientReady, async (c) => {
     logger.error({ err }, "Failed to register slash commands");
   }
 
-  await postScheduledMessage();
-  setInterval(() => {
-    postScheduledMessage().catch((err) => {
-      logger.error({ err }, "Unhandled error in scheduled post");
-    });
-  }, SCHEDULE_INTERVAL_MS);
+  const cfg = loadConfig();
+  if (!cfg.paused) await postScheduledMessage();
+  startScheduler();
 });
 
+// ─── Interaction handler ──────────────────────────────────────────────────────
 client.on(Events.InteractionCreate, async (interaction: Interaction) => {
   if (interaction.isChatInputCommand()) {
     const { commandName } = interaction;
 
+    // ── Basic ──
     if (commandName === "hello") {
       await interaction.reply("Hi there! I am alive and so happy to be here!");
+
     } else if (commandName === "ping") {
       await interaction.reply(`Pong! Latency: ${client.ws.ping}ms`);
+
     } else if (commandName === "help") {
-      await interaction.reply(
-        "**Available commands:**\n" +
-          "`/hello` — Say hi to me!\n" +
-          "`/ping` — Check my response time\n" +
-          "`/setmessage` — Edit the scheduled message\n" +
-          "`/previewmessage` — Preview the current scheduled message\n" +
-          "`/postnow` — Post the scheduled message right now\n" +
-          "`/addchannel` — Add a channel to the post list\n" +
-          "`/removechannel` — Remove a channel from the post list\n" +
-          "`/listchannels` — Show all channels the bot posts to\n" +
-          "`/help` — Show this list",
-      );
-    } else if (commandName === "previewmessage") {
-      const current = loadMessage();
       await interaction.reply({
-        content: `**Current scheduled message:**\n\n${current}`,
+        content:
+          "**Available commands:**\n" +
+          "`/log` — Submit an event log\n" +
+          "`/loghistory` — View recent event logs\n" +
+          "`/stats` — Event counts by type\n" +
+          "`/announce` — Send a one-off message to all channels\n" +
+          "`/setmessage` — Edit the scheduled reminder\n" +
+          "`/previewmessage` — Preview the scheduled reminder\n" +
+          "`/postnow` — Post the reminder right now\n" +
+          "`/pause` — Pause scheduled posts\n" +
+          "`/resume` — Resume scheduled posts\n" +
+          "`/settime` — Set fixed daily post times (UTC)\n" +
+          "`/addchannel` — Add a channel to the post list\n" +
+          "`/removechannel` — Remove a channel\n" +
+          "`/listchannels` — List configured channels\n" +
+          "`/ping` — Check response time\n" +
+          "`/hello` — Say hi",
         ephemeral: true,
       });
+
+    // ── Scheduling ──
+    } else if (commandName === "previewmessage") {
+      await interaction.reply({ content: `**Current scheduled message:**\n\n${loadMessage()}`, ephemeral: true });
+
     } else if (commandName === "postnow") {
       await interaction.deferReply({ ephemeral: true });
       await postScheduledMessage();
       await interaction.editReply("✅ Message posted to all channels!");
+
+    } else if (commandName === "pause") {
+      const cfg = loadConfig();
+      if (cfg.paused) {
+        await interaction.reply({ content: "Already paused.", ephemeral: true });
+      } else {
+        cfg.paused = true;
+        saveConfig(cfg);
+        logger.info("Scheduled posts paused");
+        await interaction.reply({ content: "⏸️ Scheduled posts paused.", ephemeral: true });
+      }
+
+    } else if (commandName === "resume") {
+      const cfg = loadConfig();
+      if (!cfg.paused) {
+        await interaction.reply({ content: "Already running.", ephemeral: true });
+      } else {
+        cfg.paused = false;
+        saveConfig(cfg);
+        logger.info("Scheduled posts resumed");
+        await interaction.reply({ content: "▶️ Scheduled posts resumed.", ephemeral: true });
+      }
+
+    } else if (commandName === "settime") {
+      const raw = interaction.options.getString("times", true).trim();
+      const cfg = loadConfig();
+      if (raw.toLowerCase() === "clear") {
+        cfg.scheduledTimes = [];
+        cfg.lastPostedDates = {};
+        saveConfig(cfg);
+        startScheduler();
+        await interaction.reply({ content: "✅ Cleared. Back to 6-hour interval.", ephemeral: true });
+      } else {
+        const times = raw.split(",").map((t) => t.trim());
+        const valid = /^\d{2}:\d{2}$/;
+        const invalid = times.filter((t) => !valid.test(t));
+        if (invalid.length > 0) {
+          await interaction.reply({ content: `❌ Invalid format: \`${invalid.join(", ")}\`. Use HH:MM (e.g. \`09:00,21:00\`).`, ephemeral: true });
+        } else {
+          cfg.scheduledTimes = times;
+          cfg.lastPostedDates = {};
+          saveConfig(cfg);
+          startScheduler();
+          await interaction.reply({ content: `✅ Will post daily at: **${times.join(", ")} UTC**.`, ephemeral: true });
+        }
+      }
+
+    } else if (commandName === "setmessage") {
+      const modal = new ModalBuilder().setCustomId("setmessage_modal").setTitle("Edit Scheduled Message");
+      const input = new TextInputBuilder()
+        .setCustomId("message_input").setLabel("New message")
+        .setStyle(TextInputStyle.Paragraph).setValue(loadMessage()).setMaxLength(2000).setRequired(true);
+      modal.addComponents(new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(input));
+      await interaction.showModal(modal);
+
+    // ── Channels ──
     } else if (commandName === "listchannels") {
       const ids = loadChannels();
+      const cfg = loadConfig();
+      const timeInfo = cfg.scheduledTimes.length > 0
+        ? `Daily at **${cfg.scheduledTimes.join(", ")} UTC**`
+        : `Every **6 hours**`;
+      const status = cfg.paused ? " ⏸️ (paused)" : "";
       if (ids.length === 0) {
-        await interaction.reply({
-          content: "No channels configured yet. Use `/addchannel` to add one.",
-          ephemeral: true,
-        });
+        await interaction.reply({ content: "No channels configured. Use `/addchannel` to add one.", ephemeral: true });
       } else {
-        const list = ids.map((id) => `<#${id}>`).join("\n");
         await interaction.reply({
-          content: `**Posting to these channels every 6 hours:**\n${list}`,
+          content: `**Posting ${timeInfo}${status}:**\n${ids.map((id) => `<#${id}>`).join("\n")}`,
           ephemeral: true,
         });
       }
+
     } else if (commandName === "addchannel") {
       const channel = interaction.options.getChannel("channel", true);
       const ids = loadChannels();
       if (ids.includes(channel.id)) {
-        await interaction.reply({
-          content: `<#${channel.id}> is already in the list.`,
-          ephemeral: true,
-        });
+        await interaction.reply({ content: `<#${channel.id}> is already in the list.`, ephemeral: true });
       } else {
         ids.push(channel.id);
         saveChannels(ids);
-        logger.info({ channelId: channel.id }, "Added channel to schedule");
-        await interaction.reply({
-          content: `✅ <#${channel.id}> added! The bot will now post there every 6 hours.`,
-          ephemeral: true,
-        });
+        await interaction.reply({ content: `✅ <#${channel.id}> added!`, ephemeral: true });
       }
+
     } else if (commandName === "removechannel") {
       const channel = interaction.options.getChannel("channel", true);
       const ids = loadChannels();
       const updated = ids.filter((id) => id !== channel.id);
       if (updated.length === ids.length) {
-        await interaction.reply({
-          content: `<#${channel.id}> wasn't in the list.`,
-          ephemeral: true,
-        });
+        await interaction.reply({ content: `<#${channel.id}> wasn't in the list.`, ephemeral: true });
       } else {
         saveChannels(updated);
-        logger.info({ channelId: channel.id }, "Removed channel from schedule");
+        await interaction.reply({ content: `✅ <#${channel.id}> removed.`, ephemeral: true });
+      }
+
+    // ── Event logs ──
+    } else if (commandName === "log") {
+      const modal = new ModalBuilder().setCustomId("log_modal").setTitle("Submit Event Log");
+      modal.addComponents(
+        new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
+          new TextInputBuilder().setCustomId("host").setLabel("Host (your code-name)").setStyle(TextInputStyle.Short).setRequired(true),
+        ),
+        new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
+          new TextInputBuilder().setCustomId("event_type").setLabel("Event type (MISSION/HARDCORE/OPERATION/TRAINING)")
+            .setStyle(TextInputStyle.Short).setRequired(true),
+        ),
+        new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
+          new TextInputBuilder().setCustomId("attendees").setLabel("Attendees").setStyle(TextInputStyle.Short).setRequired(true),
+        ),
+        new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
+          new TextInputBuilder().setCustomId("feedback").setLabel("Feedback").setStyle(TextInputStyle.Paragraph).setRequired(true),
+        ),
+      );
+      await interaction.showModal(modal);
+
+    } else if (commandName === "loghistory") {
+      const count = Math.min(interaction.options.getInteger("count") ?? 5, 10);
+      const logs = loadLogs();
+      if (logs.length === 0) {
+        await interaction.reply({ content: "No event logs yet.", ephemeral: true });
+      } else {
+        const recent = logs.slice(-count).reverse();
+        const lines = recent.map((l) => {
+          const date = new Date(l.timestamp).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+          return `**${date}** — **${l.eventType}** hosted by **${l.host}**\nAttendees: ${l.attendees}\nFeedback: ${l.feedback}`;
+        });
+        await interaction.reply({ content: `**Last ${recent.length} event log(s):**\n\n${lines.join("\n\n")}`, ephemeral: true });
+      }
+
+    } else if (commandName === "stats") {
+      const logs = loadLogs();
+      if (logs.length === 0) {
+        await interaction.reply({ content: "No event logs yet.", ephemeral: true });
+      } else {
+        const counts: Record<string, number> = {};
+        for (const l of logs) {
+          const type = l.eventType.toUpperCase();
+          counts[type] = (counts[type] ?? 0) + 1;
+        }
+        const lines = Object.entries(counts)
+          .sort((a, b) => b[1] - a[1])
+          .map(([type, n]) => `**${type}**: ${n}`);
         await interaction.reply({
-          content: `✅ <#${channel.id}> removed from the post list.`,
+          content: `**Event stats (${logs.length} total):**\n${lines.join("\n")}`,
           ephemeral: true,
         });
       }
-    } else if (commandName === "setmessage") {
-      const modal = new ModalBuilder()
-        .setCustomId("setmessage_modal")
-        .setTitle("Edit Scheduled Message");
 
-      const input = new TextInputBuilder()
-        .setCustomId("message_input")
-        .setLabel("New message")
-        .setStyle(TextInputStyle.Paragraph)
-        .setValue(loadMessage())
-        .setMaxLength(2000)
-        .setRequired(true);
-
-      const row =
+    // ── Announce ──
+    } else if (commandName === "announce") {
+      const modal = new ModalBuilder().setCustomId("announce_modal").setTitle("Announce to All Channels");
+      modal.addComponents(
         new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
-          input,
-        );
-
-      modal.addComponents(row);
+          new TextInputBuilder().setCustomId("announce_text").setLabel("Message")
+            .setStyle(TextInputStyle.Paragraph).setMaxLength(2000).setRequired(true),
+        ),
+      );
       await interaction.showModal(modal);
     }
+
   } else if (interaction.isModalSubmit()) {
+
     if (interaction.customId === "setmessage_modal") {
-      const newMessage =
-        interaction.fields.getTextInputValue("message_input");
-      saveMessage(newMessage);
-      logger.info("Scheduled message updated via /setmessage");
-      await interaction.reply({
-        content: "✅ Message updated! It will be used on the next post.",
-        ephemeral: true,
-      });
+      saveMessage(interaction.fields.getTextInputValue("message_input"));
+      await interaction.reply({ content: "✅ Message updated!", ephemeral: true });
+
+    } else if (interaction.customId === "announce_modal") {
+      await interaction.deferReply({ ephemeral: true });
+      const text = interaction.fields.getTextInputValue("announce_text");
+      await postToChannels(text);
+      await interaction.editReply("✅ Announcement sent to all channels!");
+
+    } else if (interaction.customId === "log_modal") {
+      const host      = interaction.fields.getTextInputValue("host");
+      const eventType = interaction.fields.getTextInputValue("event_type").toUpperCase();
+      const attendees = interaction.fields.getTextInputValue("attendees");
+      const feedback  = interaction.fields.getTextInputValue("feedback");
+
+      const entry: EventLog = {
+        id: Date.now().toString(),
+        timestamp: new Date().toISOString(),
+        host,
+        eventType,
+        attendees,
+        feedback,
+        submittedBy: interaction.user.tag,
+      };
+      appendLog(entry);
+
+      const formatted =
+        `**Host**: ${host}\n` +
+        `**Event type:** ${eventType}\n` +
+        `**Attendees:** ${attendees}\n` +
+        `**Feedback:** ${feedback}\n\n` +
+        `|| <@&1514024607001084107> ||`;
+
+      await postToChannels(formatted);
+      await interaction.reply({ content: "✅ Event log posted!", ephemeral: true });
     }
   }
 });

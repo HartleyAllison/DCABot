@@ -21,14 +21,23 @@ const token = process.env["DISCORD_BOT_TOKEN"];
 if (!token) throw new Error("DISCORD_BOT_TOKEN environment variable is required.");
 
 const HOSTING_PERMS_ROLE_ID = "1514021084167540857";
+const CHAT_MOD_ROLE_ID      = "1514582681353195571";
 
-function hasHostingPerms(interaction: Interaction): boolean {
+function hasRole(interaction: Interaction, roleId: string): boolean {
   if (!interaction.inGuild()) return false;
   const member = interaction.member;
   if (!member) return false;
   const roles = member.roles;
-  if (Array.isArray(roles)) return roles.includes(HOSTING_PERMS_ROLE_ID);
-  return roles.cache.has(HOSTING_PERMS_ROLE_ID);
+  if (Array.isArray(roles)) return roles.includes(roleId);
+  return roles.cache.has(roleId);
+}
+
+function hasHostingPerms(interaction: Interaction): boolean {
+  return hasRole(interaction, HOSTING_PERMS_ROLE_ID);
+}
+
+function hasChatModPerms(interaction: Interaction): boolean {
+  return hasRole(interaction, CHAT_MOD_ROLE_ID);
 }
 
 // ─── File paths ───────────────────────────────────────────────────────────────
@@ -292,15 +301,25 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
   if (interaction.isChatInputCommand()) {
     const { commandName } = interaction;
 
-    const RESTRICTED = new Set([
+    const HOSTING_ONLY = new Set([
       "log", "announce", "setmessage", "settime",
       "pause", "resume", "postnow",
-      "addchannel", "removechannel", "purge", "warn",
+      "addchannel", "removechannel",
     ]);
 
-    if (RESTRICTED.has(commandName) && !hasHostingPerms(interaction)) {
+    const MOD_ONLY = new Set(["purge", "warn"]);
+
+    if (HOSTING_ONLY.has(commandName) && !hasHostingPerms(interaction)) {
       await interaction.reply({
         content: "❌ You need the **hosting perms** role to use this command.",
+        ephemeral: true,
+      });
+      return;
+    }
+
+    if (MOD_ONLY.has(commandName) && !hasChatModPerms(interaction)) {
+      await interaction.reply({
+        content: "❌ You need the **chat moderator** role to use this command.",
         ephemeral: true,
       });
       return;

@@ -36,6 +36,7 @@ const MESSAGE_FILE   = resolve("./scheduled-message.txt");
 const CHANNELS_FILE  = resolve("./scheduled-channels.json");
 const CONFIG_FILE    = resolve("./bot-config.json");
 const LOGS_FILE      = resolve("./event-logs.json");
+const WARNS_FILE     = resolve("./warnings.json");
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 interface BotConfig {
@@ -53,6 +54,17 @@ interface EventLog {
   feedback: string;
   submittedBy: string;
 }
+
+interface Warning {
+  id: string;
+  userId: string;
+  username: string;
+  reason: string;
+  issuedBy: string;
+  timestamp: string;
+}
+
+const WARN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 // ─── Defaults ─────────────────────────────────────────────────────────────────
 const DEFAULT_MESSAGE = `Upon finishing an event, insert the log as shown:
@@ -99,6 +111,25 @@ function appendLog(entry: EventLog) {
   const logs = loadLogs();
   logs.push(entry);
   saveLogs(logs);
+}
+
+function loadWarnings(): Warning[] {
+  if (existsSync(WARNS_FILE)) return JSON.parse(readFileSync(WARNS_FILE, "utf-8"));
+  return [];
+}
+function saveWarnings(warns: Warning[]) { writeFileSync(WARNS_FILE, JSON.stringify(warns, null, 2), "utf-8"); }
+
+function getActiveWarnings(userId: string): Warning[] {
+  const now = Date.now();
+  return loadWarnings().filter(
+    (w) => w.userId === userId && now - new Date(w.timestamp).getTime() < WARN_TTL_MS,
+  );
+}
+
+function addWarning(entry: Warning): void {
+  const warns = loadWarnings();
+  warns.push(entry);
+  saveWarnings(warns);
 }
 
 // ─── Scheduler ────────────────────────────────────────────────────────────────
@@ -227,6 +258,15 @@ const commands = [
     .addIntegerOption((opt) =>
       opt.setName("count").setDescription("Number of messages to delete (max 100)").setRequired(true).setMinValue(1).setMaxValue(100),
     ),
+  new SlashCommandBuilder()
+    .setName("warn")
+    .setDescription("Issue a warning to a user (resets after 7 days)")
+    .addUserOption((opt) => opt.setName("user").setDescription("User to warn").setRequired(true))
+    .addStringOption((opt) => opt.setName("reason").setDescription("Reason for the warning").setRequired(true)),
+  new SlashCommandBuilder()
+    .setName("warnings")
+    .setDescription("Check a user's active warnings")
+    .addUserOption((opt) => opt.setName("user").setDescription("User to check").setRequired(true)),
 ].map((cmd) => cmd.toJSON());
 
 // ─── Client ───────────────────────────────────────────────────────────────────
@@ -255,7 +295,7 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
     const RESTRICTED = new Set([
       "log", "announce", "setmessage", "settime",
       "pause", "resume", "postnow",
-      "addchannel", "removechannel", "purge",
+      "addchannel", "removechannel", "purge", "warn",
     ]);
 
     if (RESTRICTED.has(commandName) && !hasHostingPerms(interaction)) {
@@ -287,6 +327,8 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
           "`/pause` — Pause scheduled posts\n" +
           "`/resume` — Resume scheduled posts\n" +
           "`/settime` — Set fixed daily post times (UTC)\n" +
+          "`/warn @user reason` — Warn a user (resets after 7 days)\n" +
+          "`/warnings @user` — Check a user's active warnings\n" +
           "`/purge <count>` — Delete messages, skipping pinned ones\n" +
           "`/addchannel` — Add a channel to the post list\n" +
           "`/removechannel` — Remove a channel\n" +
@@ -473,6 +515,57 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
       if (skipped > 0) parts.push(`Skipped **${skipped}** (pinned or older than 14 days).`);
       await interaction.editReply(parts.join(" "));
       logger.info({ channelId: channel.id, deleted: deleted.size, skipped }, "Purge completed");
+
+    // ── Warn ──
+    } else if (commandName === "warn") {
+      const target = interaction.options.getUser("user", true);
+      const reason = interaction.options.getString("reason", true);
+      const entry: Warning = {
+        id: Date.now().toString(),
+        userId: target.id,
+        username: target.tag,
+        reason,
+        issuedBy: interaction.user.tag,
+        timestamp: new Date().toISOString(),
+      };
+      addWarning(entry);
+      const active = getActiveWarnings(target.id);
+      const warnCount = active.length;
+      try {
+        await target.send(
+          `⚠️ You have received a warning in **${interaction.guild?.name ?? "the server"}**.\n` +
+          `**Reason:** ${reason}\n` +
+          `**Issued by:** ${interaction.user.tag}\n\n` +
+          `You now have **${warnCount}** active warning${warnCount !== 1 ? "s" : ""} (warnings reset after 7 days).`,
+        );
+      } catch {
+        // DMs may be closed — still log the warn
+      }
+      logger.info({ userId: target.id, reason }, "Warning issued");
+      await interaction.reply({
+        content:
+          `⚠️ **${target.tag}** has been warned.\n` +
+          `**Reason:** ${reason}\n` +
+          `**Active warnings:** ${warnCount}`,
+        ephemeral: true,
+      });
+
+    } else if (commandName === "warnings") {
+      const target = interaction.options.getUser("user", true);
+      const active = getActiveWarnings(target.id);
+      if (active.length === 0) {
+        await interaction.reply({ content: `**${target.tag}** has no active warnings.`, ephemeral: true });
+      } else {
+        const lines = active.map((w, i) => {
+          const date = new Date(w.timestamp).toLocaleDateString("en-GB", { day: "2-digit", month: "short" });
+          const expiresIn = Math.ceil((WARN_TTL_MS - (Date.now() - new Date(w.timestamp).getTime())) / 86_400_000);
+          return `**${i + 1}.** ${w.reason} — issued by ${w.issuedBy} on ${date} (expires in ${expiresIn}d)`;
+        });
+        await interaction.reply({
+          content: `**${target.tag} — ${active.length} active warning${active.length !== 1 ? "s" : ""}:**\n${lines.join("\n")}`,
+          ephemeral: true,
+        });
+      }
 
     // ── Announce ──
     } else if (commandName === "announce") {

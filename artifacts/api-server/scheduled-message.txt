@@ -5,4 +5,5 @@ Upon finishing an event, insert the log as shown:
 **Attendees:** @them
 **Feedback:** descriptive feedback
 
+**/log**
 || HI ||

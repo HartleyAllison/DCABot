@@ -278,6 +278,16 @@ const commands = [
     .setName("warnings")
     .setDescription("Check a user's active warnings")
     .addUserOption((opt) => opt.setName("user").setDescription("User to check").setRequired(true)),
+  new SlashCommandBuilder()
+    .setName("clearwarns")
+    .setDescription("Clear all active warnings for a user")
+    .addUserOption((opt) => opt.setName("user").setDescription("User to clear warns for").setRequired(true)),
+  new SlashCommandBuilder()
+    .setName("hoststats")
+    .setDescription("Look up a specific person's full event history")
+    .addStringOption((opt) =>
+      opt.setName("name").setDescription("Their code-name (must match how it was typed in logs)").setRequired(true),
+    ),
 ].map((cmd) => cmd.toJSON());
 
 // ─── Client ───────────────────────────────────────────────────────────────────
@@ -309,7 +319,7 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
       "addchannel", "removechannel",
     ]);
 
-    const MOD_ONLY = new Set(["purge", "warn"]);
+    const MOD_ONLY = new Set(["purge", "warn", "clearwarns"]);
 
     if (HOSTING_ONLY.has(commandName) && !hasHostingPerms(interaction)) {
       await interaction.reply({
@@ -350,6 +360,8 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
           "`/settime` — Set fixed daily post times (UTC)\n" +
           "`/warn @user reason` — Warn a user (resets after 7 days)\n" +
           "`/warnings @user` — Check a user's active warnings\n" +
+          "`/clearwarns @user` — Clear all warnings for a user\n" +
+          "`/hoststats name` — Full event history for one person\n" +
           "`/purge <count>` — Delete messages, skipping pinned ones\n" +
           "`/addchannel` — Add a channel to the post list\n" +
           "`/removechannel` — Remove a channel\n" +
@@ -627,6 +639,83 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
           ephemeral: true,
         });
       }
+
+    // ── Clear warns ──
+    } else if (commandName === "clearwarns") {
+      const target = interaction.options.getUser("user", true);
+      const all = loadWarnings();
+      const remaining = all.filter((w) => w.userId !== target.id);
+      const cleared = all.length - remaining.length;
+      saveWarnings(remaining);
+      logger.info({ userId: target.id, cleared }, "Warnings cleared");
+      await interaction.reply({
+        content: cleared > 0
+          ? `✅ Cleared **${cleared}** warning${cleared !== 1 ? "s" : ""} for **${target.tag}**.`
+          : `**${target.tag}** had no warnings to clear.`,
+        ephemeral: true,
+      });
+
+    // ── Host stats ──
+    } else if (commandName === "hoststats") {
+      const name = interaction.options.getString("name", true).trim();
+      const nameLower = name.toLowerCase();
+      const logs = loadLogs();
+
+      const hostedLogs  = logs.filter((l) => l.host.toLowerCase() === nameLower);
+      const attendedLogs = logs.filter(
+        (l) =>
+          l.host.toLowerCase() !== nameLower &&
+          (l.attendeeList ?? []).some((a) => a.toLowerCase() === nameLower),
+      );
+
+      if (hostedLogs.length === 0 && attendedLogs.length === 0) {
+        await interaction.reply({
+          content: `No events found for **${name}**. Make sure the spelling matches exactly how it was typed in the log.`,
+          ephemeral: true,
+        });
+        return;
+      }
+
+      const total = hostedLogs.length + attendedLogs.length;
+
+      // Event type breakdown
+      const typeCounts: Record<string, number> = {};
+      for (const l of [...hostedLogs, ...attendedLogs]) {
+        typeCounts[l.eventType] = (typeCounts[l.eventType] ?? 0) + 1;
+      }
+      const typeBreakdown = Object.entries(typeCounts)
+        .sort((a, b) => b[1] - a[1])
+        .map(([t, n]) => `${t}: ${n}`)
+        .join(" · ");
+
+      // Recent hosted
+      const recentHosted = hostedLogs
+        .slice(-5)
+        .reverse()
+        .map((l) => {
+          const date = new Date(l.timestamp).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+          return `  ${date} — **${l.eventType}** (${l.attendeeCount ?? 0} attendees)`;
+        });
+
+      // Recent attended
+      const recentAttended = attendedLogs
+        .slice(-5)
+        .reverse()
+        .map((l) => {
+          const date = new Date(l.timestamp).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+          return `  ${date} — **${l.eventType}** hosted by ${l.host}`;
+        });
+
+      const parts: string[] = [
+        `**📋 Stats for ${name} — ${total} event${total !== 1 ? "s" : ""} total**`,
+        `${typeBreakdown}`,
+        `\n**Hosted (${hostedLogs.length}):**`,
+        recentHosted.length ? recentHosted.join("\n") : "  None",
+        `\n**Attended (${attendedLogs.length}):**`,
+        recentAttended.length ? recentAttended.join("\n") : "  None",
+      ];
+
+      await interaction.reply({ content: parts.join("\n"), ephemeral: true });
 
     // ── Announce ──
     } else if (commandName === "announce") {

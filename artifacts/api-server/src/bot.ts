@@ -503,22 +503,27 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
       } else {
         // Event type counts
         const typeCounts: Record<string, number> = {};
-        // Host stats: events hosted + total attendees brought
-        const hostEvents: Record<string, number> = {};
-        const hostAttendees: Record<string, number> = {};
-        // Attendee counts (normalised to lowercase for dedup)
-        const attendeeCounts: Record<string, number> = {};
+
+        // Per-person: hosted, attended, total participation
+        const personHosted: Record<string, number>       = {};
+        const personAttended: Record<string, number>     = {};
+        const personTotal: Record<string, number>        = {};
 
         for (const l of logs) {
           const type = l.eventType.toUpperCase();
           typeCounts[type] = (typeCounts[type] ?? 0) + 1;
 
           const host = l.host.trim();
-          hostEvents[host]    = (hostEvents[host] ?? 0) + 1;
-          hostAttendees[host] = (hostAttendees[host] ?? 0) + (l.attendeeCount ?? 0);
+          personHosted[host]  = (personHosted[host] ?? 0) + 1;
+          personTotal[host]   = (personTotal[host] ?? 0) + 1;
 
           for (const a of (l.attendeeList ?? [])) {
-            attendeeCounts[a] = (attendeeCounts[a] ?? 0) + 1;
+            const name = a.trim();
+            personAttended[name] = (personAttended[name] ?? 0) + 1;
+            // Only count toward total if they weren't also the host of this event
+            if (name.toLowerCase() !== host.toLowerCase()) {
+              personTotal[name] = (personTotal[name] ?? 0) + 1;
+            }
           }
         }
 
@@ -528,24 +533,25 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
           .sort((a, b) => b[1] - a[1])
           .map(([t, n]) => `  **${t}**: ${n}`);
 
-        const hostLines = Object.entries(hostEvents)
+        const participationLines = Object.entries(personTotal)
           .sort((a, b) => b[1] - a[1])
-          .slice(0, 10)
-          .map(([h, n]) => `  **${h}**: ${n} event${n !== 1 ? "s" : ""} · ${hostAttendees[h]} attendee${hostAttendees[h] !== 1 ? "s" : ""}`);
+          .slice(0, 15)
+          .map(([name, total]) => {
+            const hosted   = personHosted[name] ?? 0;
+            const attended = personAttended[name] ?? 0;
+            const parts: string[] = [];
+            if (hosted)   parts.push(`${hosted} hosted`);
+            if (attended) parts.push(`${attended} attended`);
+            return `  **${name}**: ${total} event${total !== 1 ? "s" : ""} (${parts.join(", ")})`;
+          });
 
-        const attendeeLines = Object.entries(attendeeCounts)
-          .sort((a, b) => b[1] - a[1])
-          .slice(0, 10)
-          .map(([a, n]) => `  **${a}**: ${n} event${n !== 1 ? "s" : ""} attended`);
-
-        const parts: string[] = [
+        const output: string[] = [
           `**📊 Event Stats — ${logs.length} total · ${totalAttendees} total attendees**`,
           `\n**By type:**\n${typeLines.join("\n")}`,
-          `\n**Top hosts:**\n${hostLines.length ? hostLines.join("\n") : "  None yet"}`,
-          `\n**Top attendees:**\n${attendeeLines.length ? attendeeLines.join("\n") : "  None yet"}`,
+          `\n**Participation (hosted + attended):**\n${participationLines.length ? participationLines.join("\n") : "  None yet"}`,
         ];
 
-        await interaction.reply({ content: parts.join("\n"), ephemeral: true });
+        await interaction.reply({ content: output.join("\n"), ephemeral: true });
       }
 
     // ── Purge ──

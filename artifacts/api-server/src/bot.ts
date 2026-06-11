@@ -23,9 +23,9 @@ if (!token) {
   throw new Error("DISCORD_BOT_TOKEN environment variable is required.");
 }
 
-const SCHEDULED_CHANNEL_IDS = ["1513658932705628383"];
 const SCHEDULE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const MESSAGE_FILE = resolve("./scheduled-message.txt");
+const CHANNELS_FILE = resolve("./scheduled-channels.json");
 
 const DEFAULT_MESSAGE = `Upon finishing an event, insert the log as shown:
 
@@ -35,6 +35,8 @@ const DEFAULT_MESSAGE = `Upon finishing an event, insert the log as shown:
 **Feedback:** bried feedback
 
 || <@&1514024607001084107> ||`;
+
+const DEFAULT_CHANNELS = ["1513658932705628383"];
 
 function loadMessage(): string {
   if (existsSync(MESSAGE_FILE)) {
@@ -46,6 +48,18 @@ function loadMessage(): string {
 
 function saveMessage(text: string): void {
   writeFileSync(MESSAGE_FILE, text, "utf-8");
+}
+
+function loadChannels(): string[] {
+  if (existsSync(CHANNELS_FILE)) {
+    return JSON.parse(readFileSync(CHANNELS_FILE, "utf-8")) as string[];
+  }
+  saveChannels(DEFAULT_CHANNELS);
+  return DEFAULT_CHANNELS;
+}
+
+function saveChannels(ids: string[]): void {
+  writeFileSync(CHANNELS_FILE, JSON.stringify(ids), "utf-8");
 }
 
 const commands = [
@@ -67,6 +81,27 @@ const commands = [
   new SlashCommandBuilder()
     .setName("postnow")
     .setDescription("Immediately post the scheduled message to all channels"),
+  new SlashCommandBuilder()
+    .setName("addchannel")
+    .setDescription("Add a channel to the scheduled post list")
+    .addChannelOption((opt) =>
+      opt
+        .setName("channel")
+        .setDescription("The channel to add")
+        .setRequired(true),
+    ),
+  new SlashCommandBuilder()
+    .setName("removechannel")
+    .setDescription("Remove a channel from the scheduled post list")
+    .addChannelOption((opt) =>
+      opt
+        .setName("channel")
+        .setDescription("The channel to remove")
+        .setRequired(true),
+    ),
+  new SlashCommandBuilder()
+    .setName("listchannels")
+    .setDescription("List all channels the bot posts to"),
 ].map((cmd) => cmd.toJSON());
 
 const client = new Client({
@@ -75,7 +110,8 @@ const client = new Client({
 
 async function postScheduledMessage(): Promise<void> {
   const message = loadMessage();
-  for (const channelId of SCHEDULED_CHANNEL_IDS) {
+  const channelIds = loadChannels();
+  for (const channelId of channelIds) {
     try {
       const channel = await client.channels.fetch(channelId);
       if (!channel || !channel.isTextBased()) {
@@ -125,6 +161,9 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
           "`/setmessage` — Edit the scheduled message\n" +
           "`/previewmessage` — Preview the current scheduled message\n" +
           "`/postnow` — Post the scheduled message right now\n" +
+          "`/addchannel` — Add a channel to the post list\n" +
+          "`/removechannel` — Remove a channel from the post list\n" +
+          "`/listchannels` — Show all channels the bot posts to\n" +
           "`/help` — Show this list",
       );
     } else if (commandName === "previewmessage") {
@@ -137,6 +176,54 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
       await interaction.deferReply({ ephemeral: true });
       await postScheduledMessage();
       await interaction.editReply("✅ Message posted to all channels!");
+    } else if (commandName === "listchannels") {
+      const ids = loadChannels();
+      if (ids.length === 0) {
+        await interaction.reply({
+          content: "No channels configured yet. Use `/addchannel` to add one.",
+          ephemeral: true,
+        });
+      } else {
+        const list = ids.map((id) => `<#${id}>`).join("\n");
+        await interaction.reply({
+          content: `**Posting to these channels every 6 hours:**\n${list}`,
+          ephemeral: true,
+        });
+      }
+    } else if (commandName === "addchannel") {
+      const channel = interaction.options.getChannel("channel", true);
+      const ids = loadChannels();
+      if (ids.includes(channel.id)) {
+        await interaction.reply({
+          content: `<#${channel.id}> is already in the list.`,
+          ephemeral: true,
+        });
+      } else {
+        ids.push(channel.id);
+        saveChannels(ids);
+        logger.info({ channelId: channel.id }, "Added channel to schedule");
+        await interaction.reply({
+          content: `✅ <#${channel.id}> added! The bot will now post there every 6 hours.`,
+          ephemeral: true,
+        });
+      }
+    } else if (commandName === "removechannel") {
+      const channel = interaction.options.getChannel("channel", true);
+      const ids = loadChannels();
+      const updated = ids.filter((id) => id !== channel.id);
+      if (updated.length === ids.length) {
+        await interaction.reply({
+          content: `<#${channel.id}> wasn't in the list.`,
+          ephemeral: true,
+        });
+      } else {
+        saveChannels(updated);
+        logger.info({ channelId: channel.id }, "Removed channel from schedule");
+        await interaction.reply({
+          content: `✅ <#${channel.id}> removed from the post list.`,
+          ephemeral: true,
+        });
+      }
     } else if (commandName === "setmessage") {
       const modal = new ModalBuilder()
         .setCustomId("setmessage_modal")

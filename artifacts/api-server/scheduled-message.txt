@@ -5,4 +5,4 @@ Upon finishing an event, insert the log as shown:
 **Attendees:** @them
 **Feedback:** bried feedback
 
-|| <@&1514024607001084107> ||
+|| HI ||

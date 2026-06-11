@@ -64,6 +64,9 @@ const commands = [
   new SlashCommandBuilder()
     .setName("previewmessage")
     .setDescription("Preview the current scheduled message"),
+  new SlashCommandBuilder()
+    .setName("postnow")
+    .setDescription("Immediately post the scheduled message to all channels"),
 ].map((cmd) => cmd.toJSON());
 
 const client = new Client({
@@ -121,6 +124,7 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
           "`/ping` — Check my response time\n" +
           "`/setmessage` — Edit the scheduled message\n" +
           "`/previewmessage` — Preview the current scheduled message\n" +
+          "`/postnow` — Post the scheduled message right now\n" +
           "`/help` — Show this list",
       );
     } else if (commandName === "previewmessage") {
@@ -129,6 +133,10 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
         content: `**Current scheduled message:**\n\n${current}`,
         ephemeral: true,
       });
+    } else if (commandName === "postnow") {
+      await interaction.deferReply({ ephemeral: true });
+      await postScheduledMessage();
+      await interaction.editReply("✅ Message posted to all channels!");
     } else if (commandName === "setmessage") {
       const modal = new ModalBuilder()
         .setCustomId("setmessage_modal")

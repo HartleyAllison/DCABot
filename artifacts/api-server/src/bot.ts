@@ -221,10 +221,16 @@ const commands = [
 
   // Announce
   new SlashCommandBuilder().setName("announce").setDescription("Send a one-off message to all configured channels"),
+  new SlashCommandBuilder()
+    .setName("purge")
+    .setDescription("Delete messages in this channel, skipping pinned ones")
+    .addIntegerOption((opt) =>
+      opt.setName("count").setDescription("Number of messages to delete (max 100)").setRequired(true).setMinValue(1).setMaxValue(100),
+    ),
 ].map((cmd) => cmd.toJSON());
 
 // ─── Client ───────────────────────────────────────────────────────────────────
-const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages] });
 
 client.once(Events.ClientReady, async (c) => {
   logger.info({ tag: c.user.tag }, "Discord bot is online!");
@@ -249,7 +255,7 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
     const RESTRICTED = new Set([
       "log", "announce", "setmessage", "settime",
       "pause", "resume", "postnow",
-      "addchannel", "removechannel",
+      "addchannel", "removechannel", "purge",
     ]);
 
     if (RESTRICTED.has(commandName) && !hasHostingPerms(interaction)) {
@@ -281,6 +287,7 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
           "`/pause` — Pause scheduled posts\n" +
           "`/resume` — Resume scheduled posts\n" +
           "`/settime` — Set fixed daily post times (UTC)\n" +
+          "`/purge <count>` — Delete messages, skipping pinned ones\n" +
           "`/addchannel` — Add a channel to the post list\n" +
           "`/removechannel` — Remove a channel\n" +
           "`/listchannels` — List configured channels\n" +
@@ -443,6 +450,29 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
           ephemeral: true,
         });
       }
+
+    // ── Purge ──
+    } else if (commandName === "purge") {
+      const count = interaction.options.getInteger("count", true);
+      const channel = interaction.channel;
+      if (!channel?.isTextBased()) {
+        await interaction.reply({ content: "❌ This command can only be used in a text channel.", ephemeral: true });
+        return;
+      }
+      await interaction.deferReply({ ephemeral: true });
+      const fetched = await channel.messages.fetch({ limit: count });
+      const deletable = fetched.filter((m) => !m.pinned);
+      if (deletable.size === 0) {
+        await interaction.editReply("Nothing to delete — all fetched messages are pinned.");
+        return;
+      }
+      const textChannel = channel as TextChannel;
+      const deleted = await textChannel.bulkDelete(deletable, true);
+      const skipped = fetched.size - deleted.size;
+      const parts = [`✅ Deleted **${deleted.size}** message${deleted.size !== 1 ? "s" : ""}.`];
+      if (skipped > 0) parts.push(`Skipped **${skipped}** (pinned or older than 14 days).`);
+      await interaction.editReply(parts.join(" "));
+      logger.info({ channelId: channel.id, deleted: deleted.size, skipped }, "Purge completed");
 
     // ── Announce ──
     } else if (commandName === "announce") {

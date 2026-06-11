@@ -1,0 +1,8 @@
+Upon finishing an event, insert the log as shown:
+
+**Host**: Your Code-Name
+**Event type:** MISSION/HARDCORE/OPERATION/TRAINING
+**Attendees:** @them
+**Feedback:** bried feedback
+
+|| <@&1514024607001084107> ||

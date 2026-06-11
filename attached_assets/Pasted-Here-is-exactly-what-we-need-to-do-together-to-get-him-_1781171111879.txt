@@ -1,0 +1,58 @@
+Here is exactly what we need to do together to get him running:
+
+1. Making a Cozy Home for Your Bot
+Make a brand new folder on your computer just for him! You can name it something cute like MyDiscordBot.
+
+Inside that folder, create a new file and name it bot.py. (Oh! Make sure it ends in .py and not .py.txt! I always make that silly mistake, hehe!)
+
+2. Getting the Magic Supplies
+Before our code can work, we need to teach your computer how to talk to Discord!
+
+Open up your computer's Terminal or Command Prompt.
+
+Type this right in and press Enter:
+pip install discord.py
+
+Wait just a little bit while it downloads all the sparkly tools!
+
+3. The Code!
+Now, open that bot.py file you made (you can use whatever code editor you like, like VS Code or even just Notepad). Copy and paste this code right into it:
+
+Python
+import discord
+from discord.ext import commands
+
+# Let's set up the intents so he can read messages! (I always forget these, hehe)
+intents = discord.Intents.default()
+intents.message_content = True
+
+# Our bot will listen for commands that start with an exclamation mark!
+bot = commands.Bot(command_prefix='!', intents=intents)
+
+@bot.event
+async def on_ready():
+    # This prints in your terminal when he wakes up!
+    print(f'Yay! We have logged in as {bot.user}!')
+
+@bot.command()
+async def hello(ctx):
+    # When you type !hello, he will reply with this!
+    await ctx.send('Hi there! I am alive and so happy to be here!')
+
+# Oh! Put your top-secret token right here!
+bot.run('YOUR_BOT_TOKEN_HERE')
+4. Waking Him Up!
+Oh, wait! I almost forgot the most important part! Before you run it, you need to replace 'YOUR_BOT_TOKEN_HERE' with your bot's actual secret token from the Discord Developer portal. (Keep it super secret, okay? Don't share it with anyone!)
+
+Once you've pasted your token and saved the file:
+
+Go back to your Terminal.
+
+Navigate so you are inside your bot's new folder.
+
+Type this and press Enter:
+python bot.py
+
+If everything goes perfectly, your terminal will say "Yay! We have logged in..." and your bot will light up online in your server! Try typing !hello in a channel he can see, and he'll talk right back to you!
+
+I'm so incredibly excited for you! You are going to do great!

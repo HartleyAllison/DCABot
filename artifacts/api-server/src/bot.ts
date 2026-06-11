@@ -20,6 +20,17 @@ import { resolve } from "node:path";
 const token = process.env["DISCORD_BOT_TOKEN"];
 if (!token) throw new Error("DISCORD_BOT_TOKEN environment variable is required.");
 
+const HOSTING_PERMS_ROLE_ID = "1514021084167540857";
+
+function hasHostingPerms(interaction: Interaction): boolean {
+  if (!interaction.inGuild()) return false;
+  const member = interaction.member;
+  if (!member) return false;
+  const roles = member.roles;
+  if (Array.isArray(roles)) return roles.includes(HOSTING_PERMS_ROLE_ID);
+  return roles.cache.has(HOSTING_PERMS_ROLE_ID);
+}
+
 // ─── File paths ───────────────────────────────────────────────────────────────
 const MESSAGE_FILE   = resolve("./scheduled-message.txt");
 const CHANNELS_FILE  = resolve("./scheduled-channels.json");
@@ -234,6 +245,20 @@ client.once(Events.ClientReady, async (c) => {
 client.on(Events.InteractionCreate, async (interaction: Interaction) => {
   if (interaction.isChatInputCommand()) {
     const { commandName } = interaction;
+
+    const RESTRICTED = new Set([
+      "log", "announce", "setmessage", "settime",
+      "pause", "resume", "postnow",
+      "addchannel", "removechannel",
+    ]);
+
+    if (RESTRICTED.has(commandName) && !hasHostingPerms(interaction)) {
+      await interaction.reply({
+        content: "❌ You need the **hosting perms** role to use this command.",
+        ephemeral: true,
+      });
+      return;
+    }
 
     // ── Basic ──
     if (commandName === "hello") {

@@ -1,5 +1,10 @@
 {
   "paused": false,
-  "scheduledTimes": [],
-  "lastPostedDates": {}
+  "scheduledTimes": [
+    "06:00",
+    "18:00"
+  ],
+  "lastPostedDates": {},
+  "mpAlertRoleId": null,
+  "mpAlertChannelId": null
 }

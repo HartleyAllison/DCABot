@@ -1,9 +1,6 @@
-Upon finishing an event, insert the log as shown:
+/log 
 
 **Host**: @Yourself
 **Event type:** MISSION/HARDCORE/OPERATION/TRAINING etc
 **Attendees:** @them
 **Feedback:** descriptive feedback
-
-**/log**
-|| HI ||

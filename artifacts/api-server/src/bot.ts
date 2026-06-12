@@ -80,6 +80,7 @@ interface BotConfig {
   muteChannelIds: string[];      // channels to apply mutes on
   chatModRoleId: string | null;  // role pinged on 24hr mute
   chatAlertChannelId: string | null; // channel for chat mute alerts
+  filterLogChannelId: string | null; // channel for auto-filter deletion logs
 }
 
 interface EventLog {
@@ -184,6 +185,7 @@ const DEFAULT_CONFIG: BotConfig = {
   muteChannelIds: [],
   chatModRoleId: null,
   chatAlertChannelId: null,
+  filterLogChannelId: null,
 };
 
 // ─── Persistence helpers ──────────────────────────────────────────────────────
@@ -713,6 +715,11 @@ const commands = [
     .setDescription("Send a customisable embed message to a channel (can be pinned)")
     .addChannelOption((o) => o.setName("channel").setDescription("Channel to post the embed in").setRequired(true))
     .addBooleanOption((o) => o.setName("pin").setDescription("Auto-pin the message after sending? (default: false)").setRequired(false)),
+
+  // ── Filter log channel ──
+  new SlashCommandBuilder().setName("setfilterlog")
+    .setDescription("Set the channel where auto-deleted message logs are posted")
+    .addChannelOption((o) => o.setName("channel").setDescription("Channel to receive filter logs").setRequired(true)),
 
   // ── Filter word management ──
   new SlashCommandBuilder().setName("addfilter")
@@ -1423,6 +1430,12 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
     await interaction.showModal(modal);
 
   // ── Filter word management commands ───────────────────────────────────────
+  } else if (commandName === "setfilterlog") {
+    if (!hasChatModPerms(interaction)) { await interaction.reply({ content: "❌ Chat Mod role required.", ephemeral: true }); return; }
+    const ch = interaction.options.getChannel("channel", true);
+    const cfg = loadConfig(); cfg.filterLogChannelId = ch.id; saveConfig(cfg);
+    await interaction.reply({ content: `✅ Filter logs will now be posted in <#${ch.id}>.`, ephemeral: true });
+
   } else if (commandName === "addfilter") {
     if (!hasChatModPerms(interaction)) { await interaction.reply({ content: "❌ Chat Mod role required.", ephemeral: true }); return; }
     const word = interaction.options.getString("word", true).toLowerCase().trim();
@@ -1477,6 +1490,35 @@ client.on(Events.MessageCreate, async (message) => {
     if (result.tempMuteApplied) dm += `\n🔇 You have been temporarily muted in moderated channels (${result.tempMuteApplied}).`;
     await message.author.send(dm);
   } catch { /* DMs closed */ }
+
+  // Post to filter log channel if configured
+  const cfg = loadConfig();
+  if (cfg.filterLogChannelId) {
+    try {
+      const logCh = await client.channels.fetch(cfg.filterLogChannelId);
+      if (logCh?.isTextBased()) {
+        const preview = message.content.length > 80
+          ? message.content.slice(0, 80) + "…"
+          : message.content;
+        const censored = preview.replace(/[a-zA-Z]/g, (c, i) => i % 3 === 1 ? "*" : c);
+        const logEmbed = new EmbedBuilder()
+          .setColor(0xFF0000)
+          .setTitle("🚫 Message Auto-Deleted")
+          .addFields(
+            { name: "User", value: `<@${userId}> (${username})`, inline: true },
+            { name: "Channel", value: `<#${message.channelId}>`, inline: true },
+            { name: "Triggered by", value: `\`${matched}\``, inline: true },
+            { name: "Server warn count", value: `${result.activeCount}`, inline: true },
+            { name: "Chat strike issued", value: result.chatStrikeIssued ? "Yes" : "No", inline: true },
+            { name: "Temp mute applied", value: result.tempMuteApplied ?? "No", inline: true },
+            { name: "Message preview (censored)", value: `\`\`\`${censored}\`\`\`` },
+          )
+          .setFooter({ text: `User ID: ${userId}` })
+          .setTimestamp();
+        await (logCh as TextChannel).send({ embeds: [logEmbed] });
+      }
+    } catch (err) { logger.error({ err }, "Failed to post filter log"); }
+  }
 
   logger.info({ userId, username, matched, guildId: message.guild.id }, "Auto-filter: deleted message + issued server warn");
 });

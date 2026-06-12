@@ -9,8 +9,10 @@ import {
   TextInputBuilder,
   TextInputStyle,
   ActionRowBuilder,
+  PermissionsBitField,
   type Interaction,
   type TextChannel,
+  type Guild,
   type ModalActionRowComponentBuilder,
 } from "discord.js";
 import { logger } from "./lib/logger";
@@ -32,24 +34,45 @@ function hasRole(interaction: Interaction, roleId: string): boolean {
   if (Array.isArray(roles)) return roles.includes(roleId);
   return roles.cache.has(roleId);
 }
-const hasHostingPerms  = (i: Interaction) => hasRole(i, HOSTING_PERMS_ROLE_ID);
-const hasChatModPerms  = (i: Interaction) => hasRole(i, CHAT_MOD_ROLE_ID);
+const hasHostingPerms = (i: Interaction) => hasRole(i, HOSTING_PERMS_ROLE_ID);
+const hasChatModPerms = (i: Interaction) => hasRole(i, CHAT_MOD_ROLE_ID);
+
+function hasStrikeIssuerPerms(interaction: Interaction): boolean {
+  const cfg = loadConfig();
+  if (cfg.mpStrikeIssuerRoleId) return hasRole(interaction, cfg.mpStrikeIssuerRoleId);
+  return hasChatModPerms(interaction); // fall back to chat mod if not configured yet
+}
 
 // ─── File paths ───────────────────────────────────────────────────────────────
-const MESSAGE_FILE  = resolve("./scheduled-message.txt");
-const CHANNELS_FILE = resolve("./scheduled-channels.json");
-const CONFIG_FILE   = resolve("./bot-config.json");
-const LOGS_FILE     = resolve("./event-logs.json");
-const WARNS_FILE    = resolve("./warnings.json");
-const STRIKES_FILE  = resolve("./mp-strikes.json");
+const MESSAGE_FILE      = resolve("./scheduled-message.txt");
+const CHANNELS_FILE     = resolve("./scheduled-channels.json");
+const CONFIG_FILE       = resolve("./bot-config.json");
+const LOGS_FILE         = resolve("./event-logs.json");
+const MP_WARNS_FILE     = resolve("./mp-warnings.json");
+const MP_STRIKES_FILE   = resolve("./mp-strikes.json");
+const SRV_WARNS_FILE    = resolve("./server-warnings.json");
+const CHAT_STRIKES_FILE = resolve("./chat-strikes.json");
+const TEMP_MUTES_FILE   = resolve("./temp-mutes.json");
 
 // ─── Types ────────────────────────────────────────────────────────────────────
+interface StrikePingConfig {
+  roleId: string | null;
+  channelId: string | null;
+}
+
 interface BotConfig {
   paused: boolean;
   scheduledTimes: string[];
   lastPostedDates: Record<string, string>;
-  mpAlertRoleId: string | null;   // role pinged when user hits 3 strikes
-  mpAlertChannelId: string | null; // channel where the punishment ping is posted
+  // Per-MP-strike ping configuration (3 separate role+channel combos)
+  strikePings: [StrikePingConfig, StrikePingConfig, StrikePingConfig];
+  // Role allowed to manually add MP strikes (null = falls back to chat mod)
+  mpStrikeIssuerRoleId: string | null;
+  // Server warn / temp-mute system
+  serverWarnThreshold: number;   // server warns before temp-mute (default 3)
+  muteChannelIds: string[];      // channels to apply mutes on
+  chatModRoleId: string | null;  // role pinged on 24hr mute
+  chatAlertChannelId: string | null; // channel for chat mute alerts
 }
 
 interface EventLog {
@@ -64,26 +87,60 @@ interface EventLog {
   submittedBy: string;
 }
 
-interface Warn {
+// ── MP warn/strike types ───
+interface MPWarn {
   id: string;
   userId: string;
   username: string;
   reason: string;
   issuedBy: string;
-  timestamp: string; // expires 7 days after this
+  timestamp: string;
 }
 
 interface MPStrike {
   id: string;
   userId: string;
   username: string;
-  strikeNumber: number; // 1 | 2 | 3
-  reason: string;       // human-readable trigger description
-  issuedBy: string;     // "auto" or mod tag
+  strikeNumber: number;
+  reason: string;
+  issuedBy: string; // "auto" or mod tag
   timestamp: string;
 }
 
-const WARN_TTL_MS = 7 * 24 * 60 * 60 * 1000; // warns expire after 7 days
+// ── Server warn/chat-strike types ───
+interface ServerWarn {
+  id: string;
+  userId: string;
+  username: string;
+  reason: string;
+  issuedBy: string;
+  timestamp: string;
+  deletedMessageId: string | null;
+}
+
+interface ChatStrike {
+  id: string;
+  userId: string;
+  username: string;
+  reason: string;
+  issuedBy: string; // "auto" or mod tag
+  timestamp: string;
+}
+
+interface TempMute {
+  id: string;
+  userId: string;
+  username: string;
+  guildId: string;
+  channelIds: string[];
+  muteType: "6h" | "24h";
+  expiresAt: string; // ISO timestamp
+  reason: string;
+}
+
+const MP_WARN_TTL_MS  = 7 * 24 * 60 * 60 * 1000;
+const SRV_WARN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const CHAT_STRIKE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 // ─── Defaults ─────────────────────────────────────────────────────────────────
 const DEFAULT_MESSAGE = `Upon finishing an event, insert the log as shown:
@@ -96,204 +153,333 @@ const DEFAULT_MESSAGE = `Upon finishing an event, insert the log as shown:
 || <@&1514024607001084107> ||`;
 
 const DEFAULT_CHANNELS: string[] = ["1513658932705628383"];
-const DEFAULT_CONFIG: BotConfig  = {
+const DEFAULT_STRIKE_PING: StrikePingConfig = { roleId: null, channelId: null };
+const DEFAULT_CONFIG: BotConfig = {
   paused: false,
   scheduledTimes: [],
   lastPostedDates: {},
-  mpAlertRoleId: null,
-  mpAlertChannelId: null,
+  strikePings: [{ ...DEFAULT_STRIKE_PING }, { ...DEFAULT_STRIKE_PING }, { ...DEFAULT_STRIKE_PING }],
+  mpStrikeIssuerRoleId: null,
+  serverWarnThreshold: 3,
+  muteChannelIds: [],
+  chatModRoleId: null,
+  chatAlertChannelId: null,
 };
 
 // ─── Persistence helpers ──────────────────────────────────────────────────────
 function loadMessage(): string {
   if (existsSync(MESSAGE_FILE)) return readFileSync(MESSAGE_FILE, "utf-8");
-  saveMessage(DEFAULT_MESSAGE);
-  return DEFAULT_MESSAGE;
+  saveMessage(DEFAULT_MESSAGE); return DEFAULT_MESSAGE;
 }
 function saveMessage(t: string) { writeFileSync(MESSAGE_FILE, t, "utf-8"); }
 
 function loadChannels(): string[] {
   if (existsSync(CHANNELS_FILE)) return JSON.parse(readFileSync(CHANNELS_FILE, "utf-8"));
-  saveChannels(DEFAULT_CHANNELS);
-  return DEFAULT_CHANNELS;
+  saveChannels(DEFAULT_CHANNELS); return DEFAULT_CHANNELS;
 }
 function saveChannels(ids: string[]) { writeFileSync(CHANNELS_FILE, JSON.stringify(ids), "utf-8"); }
 
 function loadConfig(): BotConfig {
-  if (existsSync(CONFIG_FILE)) return { ...DEFAULT_CONFIG, ...JSON.parse(readFileSync(CONFIG_FILE, "utf-8")) };
-  saveConfig(DEFAULT_CONFIG);
-  return DEFAULT_CONFIG;
+  if (!existsSync(CONFIG_FILE)) { saveConfig(DEFAULT_CONFIG); return DEFAULT_CONFIG; }
+  const raw = JSON.parse(readFileSync(CONFIG_FILE, "utf-8"));
+  // Migrate old mpAlertRoleId/mpAlertChannelId to strikePings[2]
+  const merged: BotConfig = { ...DEFAULT_CONFIG, ...raw };
+  if (!merged.strikePings) merged.strikePings = [{ ...DEFAULT_STRIKE_PING }, { ...DEFAULT_STRIKE_PING }, { ...DEFAULT_STRIKE_PING }];
+  if (raw.mpAlertRoleId && !merged.strikePings[2].roleId)    merged.strikePings[2].roleId    = raw.mpAlertRoleId;
+  if (raw.mpAlertChannelId && !merged.strikePings[2].channelId) merged.strikePings[2].channelId = raw.mpAlertChannelId;
+  return merged;
 }
 function saveConfig(cfg: BotConfig) { writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2), "utf-8"); }
 
 function loadLogs(): EventLog[] {
-  if (existsSync(LOGS_FILE)) return JSON.parse(readFileSync(LOGS_FILE, "utf-8"));
-  return [];
+  if (existsSync(LOGS_FILE)) return JSON.parse(readFileSync(LOGS_FILE, "utf-8")); return [];
 }
 function saveLogs(logs: EventLog[]) { writeFileSync(LOGS_FILE, JSON.stringify(logs, null, 2), "utf-8"); }
 function appendLog(e: EventLog) { const l = loadLogs(); l.push(e); saveLogs(l); }
 
-// ─── Warn helpers ─────────────────────────────────────────────────────────────
-function loadWarns(): Warn[] {
-  if (existsSync(WARNS_FILE)) return JSON.parse(readFileSync(WARNS_FILE, "utf-8"));
+// ─── MP Warn helpers ──────────────────────────────────────────────────────────
+function loadMPWarns(): MPWarn[] {
+  if (existsSync(MP_WARNS_FILE)) return JSON.parse(readFileSync(MP_WARNS_FILE, "utf-8"));
+  // Migrate from old warnings.json if present
+  const OLD = resolve("./warnings.json");
+  if (existsSync(OLD)) { const d = JSON.parse(readFileSync(OLD, "utf-8")); saveMPWarns(d); return d; }
   return [];
 }
-function saveWarns(w: Warn[]) { writeFileSync(WARNS_FILE, JSON.stringify(w, null, 2), "utf-8"); }
-
-function getActiveWarns(userId: string): Warn[] {
+function saveMPWarns(w: MPWarn[]) { writeFileSync(MP_WARNS_FILE, JSON.stringify(w, null, 2), "utf-8"); }
+function getActiveMPWarns(userId: string): MPWarn[] {
   const now = Date.now();
-  return loadWarns().filter((w) => w.userId === userId && now - new Date(w.timestamp).getTime() < WARN_TTL_MS);
+  return loadMPWarns().filter((w) => w.userId === userId && now - new Date(w.timestamp).getTime() < MP_WARN_TTL_MS);
 }
-
-function getWeeklyWarns(userId: string): Warn[] {
-  return getActiveWarns(userId); // warns already expire after 7 days = same as weekly window
+function getAllMPWarns(userId: string): MPWarn[] {
+  return loadMPWarns().filter((w) => w.userId === userId);
 }
-
-function addWarn(entry: Warn): void { const w = loadWarns(); w.push(entry); saveWarns(w); }
-
-function removeLatestWarn(userId: string): Warn | null {
-  const all = loadWarns();
-  const now = Date.now();
-  const active = all
-    .map((w, i) => ({ w, i }))
-    .filter(({ w }) => w.userId === userId && now - new Date(w.timestamp).getTime() < WARN_TTL_MS)
+function addMPWarn(e: MPWarn) { const w = loadMPWarns(); w.push(e); saveMPWarns(w); }
+function removeLatestMPWarn(userId: string): MPWarn | null {
+  const all = loadMPWarns(), now = Date.now();
+  const idx = all.map((w, i) => ({ w, i }))
+    .filter(({ w }) => w.userId === userId && now - new Date(w.timestamp).getTime() < MP_WARN_TTL_MS)
     .sort((a, b) => new Date(b.w.timestamp).getTime() - new Date(a.w.timestamp).getTime());
-  if (!active.length) return null;
-  const removed = active[0]!.w;
-  all.splice(active[0]!.i, 1);
-  saveWarns(all);
-  return removed;
+  if (!idx.length) return null;
+  const removed = idx[0]!.w;
+  all.splice(idx[0]!.i, 1); saveMPWarns(all); return removed;
 }
-
-function clearAllWarns(userId: string): number {
-  const all = loadWarns();
-  const kept = all.filter((w) => w.userId !== userId);
-  saveWarns(kept);
-  return all.length - kept.length;
+function clearAllMPWarns(userId: string): number {
+  const all = loadMPWarns(), kept = all.filter((w) => w.userId !== userId);
+  saveMPWarns(kept); return all.length - kept.length;
 }
 
 // ─── MP Strike helpers ────────────────────────────────────────────────────────
-function loadStrikes(): MPStrike[] {
-  if (existsSync(STRIKES_FILE)) return JSON.parse(readFileSync(STRIKES_FILE, "utf-8"));
+function loadMPStrikes(): MPStrike[] {
+  if (existsSync(MP_STRIKES_FILE)) return JSON.parse(readFileSync(MP_STRIKES_FILE, "utf-8"));
+  const OLD = resolve("./strikes.json");
+  if (existsSync(OLD)) { const d = JSON.parse(readFileSync(OLD, "utf-8")); saveMPStrikes(d); return d; }
   return [];
 }
-function saveStrikes(s: MPStrike[]) { writeFileSync(STRIKES_FILE, JSON.stringify(s, null, 2), "utf-8"); }
-
-function getActiveStrikes(userId: string): MPStrike[] {
-  return loadStrikes().filter((s) => s.userId === userId);
+function saveMPStrikes(s: MPStrike[]) { writeFileSync(MP_STRIKES_FILE, JSON.stringify(s, null, 2), "utf-8"); }
+function getActiveMPStrikes(userId: string): MPStrike[] {
+  return loadMPStrikes().filter((s) => s.userId === userId);
 }
-
-function addStrike(entry: MPStrike): void { const s = loadStrikes(); s.push(entry); saveStrikes(s); }
-
-function removeLatestStrike(userId: string): MPStrike | null {
-  const all = loadStrikes();
-  const userStrikes = all
-    .map((s, i) => ({ s, i }))
-    .filter(({ s }) => s.userId === userId)
+function addMPStrike(e: MPStrike) { const s = loadMPStrikes(); s.push(e); saveMPStrikes(s); }
+function removeLatestMPStrike(userId: string): MPStrike | null {
+  const all = loadMPStrikes();
+  const idx = all.map((s, i) => ({ s, i })).filter(({ s }) => s.userId === userId)
     .sort((a, b) => new Date(b.s.timestamp).getTime() - new Date(a.s.timestamp).getTime());
-  if (!userStrikes.length) return null;
-  const removed = userStrikes[0]!.s;
-  all.splice(userStrikes[0]!.i, 1);
-  saveStrikes(all);
-  return removed;
+  if (!idx.length) return null;
+  const removed = idx[0]!.s;
+  all.splice(idx[0]!.i, 1); saveMPStrikes(all); return removed;
+}
+function clearAllMPStrikes(userId: string): number {
+  const all = loadMPStrikes(), kept = all.filter((s) => s.userId !== userId);
+  saveMPStrikes(kept); return all.length - kept.length;
+}
+function isInMPPunishment(userId: string): boolean { return getActiveMPStrikes(userId).length >= 3; }
+
+// ─── Server Warn helpers ──────────────────────────────────────────────────────
+function loadSrvWarns(): ServerWarn[] {
+  if (existsSync(SRV_WARNS_FILE)) return JSON.parse(readFileSync(SRV_WARNS_FILE, "utf-8")); return [];
+}
+function saveSrvWarns(w: ServerWarn[]) { writeFileSync(SRV_WARNS_FILE, JSON.stringify(w, null, 2), "utf-8"); }
+function getActiveSrvWarns(userId: string): ServerWarn[] {
+  const now = Date.now();
+  return loadSrvWarns().filter((w) => w.userId === userId && now - new Date(w.timestamp).getTime() < SRV_WARN_TTL_MS);
+}
+function getAllSrvWarns(userId: string): ServerWarn[] {
+  return loadSrvWarns().filter((w) => w.userId === userId);
+}
+function addSrvWarn(e: ServerWarn) { const w = loadSrvWarns(); w.push(e); saveSrvWarns(w); }
+
+// ─── Chat Strike helpers ──────────────────────────────────────────────────────
+function loadChatStrikes(): ChatStrike[] {
+  if (existsSync(CHAT_STRIKES_FILE)) return JSON.parse(readFileSync(CHAT_STRIKES_FILE, "utf-8")); return [];
+}
+function saveChatStrikes(s: ChatStrike[]) { writeFileSync(CHAT_STRIKES_FILE, JSON.stringify(s, null, 2), "utf-8"); }
+function getActiveChatStrikes(userId: string): ChatStrike[] {
+  const now = Date.now();
+  return loadChatStrikes().filter((s) => s.userId === userId && now - new Date(s.timestamp).getTime() < CHAT_STRIKE_TTL_MS);
+}
+function getAllChatStrikes(userId: string): ChatStrike[] {
+  return loadChatStrikes().filter((s) => s.userId === userId);
+}
+function addChatStrike(e: ChatStrike) { const s = loadChatStrikes(); s.push(e); saveChatStrikes(s); }
+function removeLatestChatStrike(userId: string): ChatStrike | null {
+  const all = loadChatStrikes();
+  const idx = all.map((s, i) => ({ s, i })).filter(({ s }) => s.userId === userId)
+    .sort((a, b) => new Date(b.s.timestamp).getTime() - new Date(a.s.timestamp).getTime());
+  if (!idx.length) return null;
+  const removed = idx[0]!.s;
+  all.splice(idx[0]!.i, 1); saveChatStrikes(all); return removed;
 }
 
-function clearAllStrikes(userId: string): number {
-  const all = loadStrikes();
-  const kept = all.filter((s) => s.userId !== userId);
-  saveStrikes(kept);
-  return all.length - kept.length;
+// ─── Temp Mute persistence ────────────────────────────────────────────────────
+const activeMuteTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function loadTempMutes(): TempMute[] {
+  if (existsSync(TEMP_MUTES_FILE)) return JSON.parse(readFileSync(TEMP_MUTES_FILE, "utf-8")); return [];
+}
+function saveTempMutes(m: TempMute[]) { writeFileSync(TEMP_MUTES_FILE, JSON.stringify(m, null, 2), "utf-8"); }
+function addTempMuteRecord(e: TempMute) { const m = loadTempMutes(); m.push(e); saveTempMutes(m); }
+function removeTempMuteRecord(userId: string) {
+  saveTempMutes(loadTempMutes().filter((m) => m.userId !== userId));
 }
 
-function isInPunishment(userId: string): boolean {
-  return getActiveStrikes(userId).length >= 3;
+async function applyChannelMute(guild: Guild, userId: string, channelIds: string[], deny: boolean): Promise<void> {
+  for (const channelId of channelIds) {
+    try {
+      const channel = await guild.channels.fetch(channelId);
+      if (!channel?.isTextBased()) continue;
+      const tc = channel as TextChannel;
+      if (deny) {
+        await tc.permissionOverwrites.edit(userId, { SendMessages: false });
+      } else {
+        const existing = tc.permissionOverwrites.cache.get(userId);
+        if (existing) await tc.permissionOverwrites.delete(userId);
+      }
+    } catch (err) { logger.error({ err, channelId, userId }, "Failed to apply channel mute"); }
+  }
 }
 
-// ─── Punishment ping ──────────────────────────────────────────────────────────
-async function sendPunishmentAlert(userId: string, username: string): Promise<void> {
+async function unmute(muteId: string, guild: Guild): Promise<void> {
+  const mutes = loadTempMutes();
+  const mute = mutes.find((m) => m.id === muteId);
+  if (!mute) return;
+  await applyChannelMute(guild, mute.userId, mute.channelIds, false);
+  removeTempMuteRecord(mute.userId);
+  activeMuteTimers.delete(mute.userId);
+  logger.info({ userId: mute.userId, muteType: mute.muteType }, "Temp mute expired and removed");
+}
+
+function scheduleMute(mute: TempMute, guild: Guild): void {
+  const msLeft = Math.max(0, new Date(mute.expiresAt).getTime() - Date.now());
+  const timer = setTimeout(() => unmute(mute.id, guild).catch((err) => logger.error({ err }, "Unmute error")), msLeft);
+  activeMuteTimers.set(mute.userId, timer);
+}
+
+async function restoreMutes(guild: Guild): Promise<void> {
+  const mutes = loadTempMutes();
+  const now = Date.now();
+  for (const mute of mutes) {
+    if (new Date(mute.expiresAt).getTime() <= now) {
+      await applyChannelMute(guild, mute.userId, mute.channelIds, false);
+      removeTempMuteRecord(mute.userId);
+    } else {
+      await applyChannelMute(guild, mute.userId, mute.channelIds, true);
+      scheduleMute(mute, guild);
+    }
+  }
+}
+
+// ─── MP Strike ping ───────────────────────────────────────────────────────────
+async function sendMPStrikeAlert(
+  userId: string, username: string, strikeNumber: number, reason: string,
+): Promise<void> {
   const cfg = loadConfig();
-  const roleTag   = cfg.mpAlertRoleId    ? `<@&${cfg.mpAlertRoleId}>` : "@MP Team";
-  const channelId = cfg.mpAlertChannelId ?? loadChannels()[0];
+  const pingCfg = cfg.strikePings[strikeNumber - 1];
+  if (!pingCfg) return;
+  const roleTag = pingCfg.roleId ? `<@&${pingCfg.roleId}>` : null;
+  const channelId = pingCfg.channelId ?? loadChannels()[0];
   if (!channelId) return;
   try {
     const ch = await client.channels.fetch(channelId);
     if (!ch?.isTextBased()) return;
+    const isPunishment = strikeNumber >= 3;
     await (ch as TextChannel).send(
-      `🚨 ${roleTag} — **${username}** (<@${userId}>) has received their **3rd MP Strike** and is now in punishment.\n` +
-      `They cannot receive further warns or strikes until punishment is resolved.`,
+      (roleTag ? `${roleTag} ` : "") +
+      `🚨 **MP Strike ${strikeNumber}** issued to **${username}** (<@${userId}>)\n` +
+      `Reason: ${reason}` +
+      (isPunishment ? `\n\n🔴 This user now has 3 MP strikes and is in **punishment mode**. No further warns or strikes until resolved.` : ""),
     );
-  } catch (err) {
-    logger.error({ err }, "Failed to send punishment alert");
-  }
+  } catch (err) { logger.error({ err }, "Failed to send MP strike alert"); }
 }
 
-// ─── Core warn-issue logic ────────────────────────────────────────────────────
-interface WarnResult {
-  warn: Warn;
+// ─── Core MP warn-issue logic ─────────────────────────────────────────────────
+interface MPWarnResult {
+  warn: MPWarn;
   newStrike: MPStrike | null;
   punishmentTriggered: boolean;
 }
 
-async function issueWarn(
-  userId: string,
-  username: string,
-  reason: string,
-  issuedBy: string,
-): Promise<WarnResult> {
-  const warn: Warn = {
-    id: `w_${Date.now()}`,
-    userId,
-    username,
-    reason,
-    issuedBy,
-    timestamp: new Date().toISOString(),
-  };
-  addWarn(warn);
-
-  const weeklyWarns  = getWeeklyWarns(userId);   // includes the one just added
-  const activeStrikes = getActiveStrikes(userId);
-  const strikeCount  = activeStrikes.length;
-
+async function issueMPWarn(userId: string, username: string, reason: string, issuedBy: string): Promise<MPWarnResult> {
+  const warn: MPWarn = { id: `mpw_${Date.now()}`, userId, username, reason, issuedBy, timestamp: new Date().toISOString() };
+  addMPWarn(warn);
+  const weeklyWarns   = getActiveMPWarns(userId);
+  const activeStrikes = getActiveMPStrikes(userId);
+  const strikeCount   = activeStrikes.length;
   let newStrike: MPStrike | null = null;
-
-  // Trigger a new strike?
-  const shouldStrike =
-    (strikeCount === 0 && weeklyWarns.length >= 2) || // 2nd warn this week → first strike
-    (strikeCount >= 1);                                // any warn while already has strikes
-
+  const shouldStrike = (strikeCount === 0 && weeklyWarns.length >= 2) || strikeCount >= 1;
   if (shouldStrike && strikeCount < 3) {
     const nextNumber = strikeCount + 1;
-    const strikeReason =
-      strikeCount === 0
-        ? "2 warnings issued in one week"
-        : `Warning issued while holding ${strikeCount} MP strike${strikeCount > 1 ? "s" : ""}`;
-
-    newStrike = {
-      id: `s_${Date.now()}`,
-      userId,
-      username,
-      strikeNumber: nextNumber,
-      reason: strikeReason,
-      issuedBy: "auto",
-      timestamp: new Date().toISOString(),
-    };
-    addStrike(newStrike);
+    const strikeReason = strikeCount === 0
+      ? "2 warnings in one week"
+      : `Warning issued while holding ${strikeCount} MP strike${strikeCount > 1 ? "s" : ""}`;
+    newStrike = { id: `mps_${Date.now()}`, userId, username, strikeNumber: nextNumber, reason: strikeReason, issuedBy: "auto", timestamp: new Date().toISOString() };
+    addMPStrike(newStrike);
+    await sendMPStrikeAlert(userId, username, nextNumber, strikeReason);
   }
-
-  const punishmentTriggered = newStrike !== null && getActiveStrikes(userId).length >= 3;
-  if (punishmentTriggered) {
-    await sendPunishmentAlert(userId, username);
-  }
-
+  const punishmentTriggered = newStrike !== null && getActiveMPStrikes(userId).length >= 3;
   return { warn, newStrike, punishmentTriggered };
+}
+
+// ─── Server warn + chat-strike logic ─────────────────────────────────────────
+interface SrvWarnResult {
+  warn: ServerWarn;
+  activeCount: number;
+  tempMuteApplied: "6h" | "24h" | null;
+  chatStrikeIssued: boolean;
+}
+
+async function issueSrvWarn(
+  guild: Guild, userId: string, username: string,
+  reason: string, issuedBy: string, messageId: string | null,
+): Promise<SrvWarnResult> {
+  const warn: ServerWarn = {
+    id: `sw_${Date.now()}`, userId, username, reason, issuedBy,
+    timestamp: new Date().toISOString(), deletedMessageId: messageId,
+  };
+  addSrvWarn(warn);
+  const activeWarns = getActiveSrvWarns(userId);
+  const cfg = loadConfig();
+  const threshold = cfg.serverWarnThreshold;
+  let tempMuteApplied: "6h" | "24h" | null = null;
+  let chatStrikeIssued = false;
+
+  if (activeWarns.length >= threshold && cfg.muteChannelIds.length > 0) {
+    // Check if user already has a recent chat strike → escalate to 24hr
+    const recentChatStrikes = getActiveChatStrikes(userId);
+    const muteType: "6h" | "24h" = recentChatStrikes.length > 0 ? "24h" : "6h";
+    const muteMs = muteType === "6h" ? 6 * 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
+    const expiresAt = new Date(Date.now() + muteMs).toISOString();
+    const muteReason = muteType === "24h"
+      ? `${threshold}+ server warns while holding a recent chat strike`
+      : `${threshold}+ server warns in one week`;
+
+    const mute: TempMute = {
+      id: `tm_${Date.now()}`, userId, username,
+      guildId: guild.id, channelIds: cfg.muteChannelIds,
+      muteType, expiresAt, reason: muteReason,
+    };
+
+    await applyChannelMute(guild, userId, cfg.muteChannelIds, true);
+    addTempMuteRecord(mute);
+    scheduleMute(mute, guild);
+    tempMuteApplied = muteType;
+
+    // Auto-issue a chat strike
+    const chatStrike: ChatStrike = {
+      id: `cs_${Date.now()}`, userId, username,
+      reason: `${muteType} temp-mute applied (${muteReason})`,
+      issuedBy: "auto", timestamp: new Date().toISOString(),
+    };
+    addChatStrike(chatStrike);
+    chatStrikeIssued = true;
+
+    // If 24hr mute, ping the chat mod role
+    if (muteType === "24h") {
+      const alertChannelId = cfg.chatAlertChannelId ?? loadChannels()[0];
+      const roleTag = cfg.chatModRoleId ? `<@&${cfg.chatModRoleId}>` : "@Chat Mod";
+      if (alertChannelId) {
+        try {
+          const ch = await client.channels.fetch(alertChannelId);
+          if (ch?.isTextBased()) {
+            await (ch as TextChannel).send(
+              `${roleTag} 🔴 **24-hour channel mute** applied to **${username}** (<@${userId}>)\n` +
+              `Reason: ${muteReason}\n` +
+              `This user has been muted in ${cfg.muteChannelIds.map((id) => `<#${id}>`).join(", ")} for 24 hours.`,
+            );
+          }
+        } catch (err) { logger.error({ err }, "Failed to send 24hr mute alert"); }
+      }
+    }
+  }
+
+  return { warn, activeCount: activeWarns.length, tempMuteApplied, chatStrikeIssued };
 }
 
 // ─── Scheduler ────────────────────────────────────────────────────────────────
 const INTERVAL_MS = 6 * 60 * 60 * 1000;
 let intervalTimer: ReturnType<typeof setInterval> | null = null;
 
-function todayUTC(): string { return new Date().toISOString().slice(0, 10); }
-function currentTimeUTC(): string {
+function todayUTC() { return new Date().toISOString().slice(0, 10); }
+function currentTimeUTC() {
   const n = new Date();
   return `${String(n.getUTCHours()).padStart(2, "0")}:${String(n.getUTCMinutes()).padStart(2, "0")}`;
 }
@@ -303,20 +489,17 @@ function startScheduler(): void {
   const cfg = loadConfig();
   if (cfg.scheduledTimes.length > 0) {
     intervalTimer = setInterval(async () => {
-      const c = loadConfig();
-      if (c.paused) return;
+      const c = loadConfig(); if (c.paused) return;
       const now = currentTimeUTC(), today = todayUTC();
       if (c.scheduledTimes.includes(now) && c.lastPostedDates[now] !== today) {
-        c.lastPostedDates[now] = today;
-        saveConfig(c);
+        c.lastPostedDates[now] = today; saveConfig(c);
         await postScheduledMessage().catch((e) => logger.error({ e }, "Scheduled post error"));
       }
     }, 60_000);
     logger.info({ times: cfg.scheduledTimes }, "Scheduler on fixed times (UTC)");
   } else {
     intervalTimer = setInterval(async () => {
-      if (!loadConfig().paused)
-        await postScheduledMessage().catch((e) => logger.error({ e }, "Scheduled post error"));
+      if (!loadConfig().paused) await postScheduledMessage().catch((e) => logger.error({ e }, "Scheduled post error"));
     }, INTERVAL_MS);
     logger.info("Scheduler on 6-hour interval");
   }
@@ -328,10 +511,8 @@ async function postScheduledMessage(): Promise<void> {
   for (const id of loadChannels()) {
     try {
       const ch = await client.channels.fetch(id);
-      if (!ch?.isTextBased()) continue;
-      await (ch as TextChannel).send(msg);
-      logger.info({ channelId: id }, "Posted scheduled message");
-    } catch (err) { logger.error({ err, channelId: id }, "Failed to post scheduled message"); }
+      if (ch?.isTextBased()) { await (ch as TextChannel).send(msg); logger.info({ channelId: id }, "Posted scheduled message"); }
+    } catch (err) { logger.error({ err, channelId: id }, "Failed to post"); }
   }
 }
 
@@ -347,82 +528,99 @@ async function postToChannels(content: string): Promise<void> {
 // ─── Slash command definitions ────────────────────────────────────────────────
 const commands = [
   new SlashCommandBuilder().setName("hello").setDescription("Say hi to the bot!"),
-  new SlashCommandBuilder().setName("ping").setDescription("Check the bot's response time"),
+  new SlashCommandBuilder().setName("ping").setDescription("Check response time"),
   new SlashCommandBuilder().setName("help").setDescription("Show available commands"),
 
   // Scheduling
-  new SlashCommandBuilder().setName("setmessage").setDescription("Edit the message posted on schedule"),
-  new SlashCommandBuilder().setName("previewmessage").setDescription("Preview the current scheduled message"),
-  new SlashCommandBuilder().setName("postnow").setDescription("Post the scheduled message immediately"),
-  new SlashCommandBuilder().setName("pause").setDescription("Pause all scheduled posts"),
+  new SlashCommandBuilder().setName("setmessage").setDescription("Edit the scheduled reminder"),
+  new SlashCommandBuilder().setName("previewmessage").setDescription("Preview the scheduled reminder"),
+  new SlashCommandBuilder().setName("postnow").setDescription("Post the reminder immediately"),
+  new SlashCommandBuilder().setName("pause").setDescription("Pause scheduled posts"),
   new SlashCommandBuilder().setName("resume").setDescription("Resume scheduled posts"),
-  new SlashCommandBuilder()
-    .setName("settime")
-    .setDescription("Set fixed daily post times in UTC — or type 'clear' to use 6hr interval")
+  new SlashCommandBuilder().setName("settime")
+    .setDescription("Set fixed daily post times in UTC (or 'clear' for 6hr interval)")
     .addStringOption((o) => o.setName("times").setDescription("e.g. 09:00,21:00 or 'clear'").setRequired(true)),
 
   // Channels
-  new SlashCommandBuilder()
-    .setName("addchannel").setDescription("Add a channel to the scheduled post list")
+  new SlashCommandBuilder().setName("addchannel").setDescription("Add a channel to the post list")
     .addChannelOption((o) => o.setName("channel").setDescription("Channel to add").setRequired(true)),
-  new SlashCommandBuilder()
-    .setName("removechannel").setDescription("Remove a channel from the scheduled post list")
+  new SlashCommandBuilder().setName("removechannel").setDescription("Remove a channel from the post list")
     .addChannelOption((o) => o.setName("channel").setDescription("Channel to remove").setRequired(true)),
-  new SlashCommandBuilder().setName("listchannels").setDescription("List all channels the bot posts to"),
+  new SlashCommandBuilder().setName("listchannels").setDescription("List configured posting channels"),
 
   // Event logs
   new SlashCommandBuilder().setName("log").setDescription("Submit an event log"),
-  new SlashCommandBuilder()
-    .setName("loghistory").setDescription("Show recent event logs")
+  new SlashCommandBuilder().setName("loghistory").setDescription("Show recent event logs")
     .addIntegerOption((o) => o.setName("count").setDescription("How many (default 5, max 10)").setRequired(false)),
   new SlashCommandBuilder().setName("stats").setDescription("Show event participation stats"),
-  new SlashCommandBuilder()
-    .setName("hoststats").setDescription("Look up a specific person's full event history")
+  new SlashCommandBuilder().setName("hoststats").setDescription("Full event history for one person")
     .addStringOption((o) => o.setName("name").setDescription("Their code-name").setRequired(true)),
 
   // Announce / purge
-  new SlashCommandBuilder().setName("announce").setDescription("Send a one-off message to all configured channels"),
-  new SlashCommandBuilder()
-    .setName("purge").setDescription("Delete messages in this channel, skipping pinned ones")
-    .addIntegerOption((o) =>
-      o.setName("count").setDescription("Number to delete (max 100)").setRequired(true).setMinValue(1).setMaxValue(100)),
+  new SlashCommandBuilder().setName("announce").setDescription("Send a one-off message to all channels"),
+  new SlashCommandBuilder().setName("purge").setDescription("Delete messages in this channel (skips pinned)")
+    .addIntegerOption((o) => o.setName("count").setDescription("Number to delete (max 100)").setRequired(true).setMinValue(1).setMaxValue(100)),
 
-  // ── Warn system ──
-  new SlashCommandBuilder()
-    .setName("warn").setDescription("Issue a warning to a user")
+  // ── MP Warn/Strike system ──
+  new SlashCommandBuilder().setName("warn").setDescription("Issue an MP warning to a user")
     .addUserOption((o) => o.setName("user").setDescription("User to warn").setRequired(true))
-    .addStringOption((o) => o.setName("reason").setDescription("Reason for the warning").setRequired(true)),
-  new SlashCommandBuilder()
-    .setName("warns").setDescription("View a user's active warnings and MP strikes")
+    .addStringOption((o) => o.setName("reason").setDescription("Reason").setRequired(true)),
+  new SlashCommandBuilder().setName("warns").setDescription("View a user's MP warns and strikes")
     .addUserOption((o) => o.setName("user").setDescription("User to check").setRequired(true)),
-  new SlashCommandBuilder()
-    .setName("removewarn").setDescription("Remove the most recent active warning from a user")
+  new SlashCommandBuilder().setName("removewarn").setDescription("Remove the most recent MP warn from a user")
     .addUserOption((o) => o.setName("user").setDescription("User").setRequired(true)),
-  new SlashCommandBuilder()
-    .setName("clearwarns").setDescription("Remove ALL active warnings from a user")
+  new SlashCommandBuilder().setName("clearwarns").setDescription("Remove ALL MP warns from a user")
     .addUserOption((o) => o.setName("user").setDescription("User").setRequired(true)),
-
-  // ── MP Strike system ──
-  new SlashCommandBuilder()
-    .setName("strikes").setDescription("View a user's MP strikes")
+  new SlashCommandBuilder().setName("strikes").setDescription("View a user's MP strikes")
     .addUserOption((o) => o.setName("user").setDescription("User to check").setRequired(true)),
-  new SlashCommandBuilder()
-    .setName("removestrike").setDescription("Remove the most recent MP strike from a user")
+  new SlashCommandBuilder().setName("addstrike").setDescription("Manually issue an MP strike")
+    .addUserOption((o) => o.setName("user").setDescription("User").setRequired(true))
+    .addStringOption((o) => o.setName("reason").setDescription("Reason for the strike").setRequired(true)),
+  new SlashCommandBuilder().setName("removestrike").setDescription("Remove the most recent MP strike from a user")
     .addUserOption((o) => o.setName("user").setDescription("User").setRequired(true)),
-  new SlashCommandBuilder()
-    .setName("clearstrikes").setDescription("Remove ALL MP strikes from a user (clears punishment)")
+  new SlashCommandBuilder().setName("clearstrikes").setDescription("Remove ALL MP strikes from a user")
     .addUserOption((o) => o.setName("user").setDescription("User").setRequired(true)),
+  new SlashCommandBuilder().setName("warnlog").setDescription("Full audit trail of warns and strikes for a user")
+    .addUserOption((o) => o.setName("user").setDescription("User to look up").setRequired(true)),
 
-  // MP alert config
-  new SlashCommandBuilder()
-    .setName("setmpalert")
-    .setDescription("Set the role and channel to ping when a user reaches 3 MP strikes")
+  // ── MP Strike config ──
+  new SlashCommandBuilder().setName("setstrikeconfig")
+    .setDescription("Set the role and channel to ping for a specific MP strike number")
+    .addIntegerOption((o) => o.setName("strike").setDescription("Strike number (1, 2, or 3)").setRequired(true).setMinValue(1).setMaxValue(3))
     .addRoleOption((o) => o.setName("role").setDescription("Role to ping").setRequired(true))
+    .addChannelOption((o) => o.setName("channel").setDescription("Channel to post alert in").setRequired(true)),
+  new SlashCommandBuilder().setName("setstrikeissuer")
+    .setDescription("Set which role can manually issue MP strikes (/addstrike)")
+    .addRoleOption((o) => o.setName("role").setDescription("Role to grant /addstrike access").setRequired(true)),
+
+  // ── Server warn / temp-mute system ──
+  new SlashCommandBuilder().setName("serverwarn").setDescription("Issue a server (chat) warning to a user")
+    .addUserOption((o) => o.setName("user").setDescription("User to warn").setRequired(true))
+    .addStringOption((o) => o.setName("reason").setDescription("Reason for the warning").setRequired(true))
+    .addStringOption((o) => o.setName("message_id").setDescription("Message ID to delete (optional)").setRequired(false)),
+  new SlashCommandBuilder().setName("serverwarns").setDescription("View a user's server warns and chat strikes")
+    .addUserOption((o) => o.setName("user").setDescription("User to check").setRequired(true)),
+  new SlashCommandBuilder().setName("removechatstrike").setDescription("Remove the most recent chat strike from a user")
+    .addUserOption((o) => o.setName("user").setDescription("User").setRequired(true)),
+
+  // ── Mute config ──
+  new SlashCommandBuilder().setName("addmutechannel").setDescription("Add a channel to the temp-mute list")
+    .addChannelOption((o) => o.setName("channel").setDescription("Channel to mute on violations").setRequired(true)),
+  new SlashCommandBuilder().setName("removemutechannel").setDescription("Remove a channel from the temp-mute list")
+    .addChannelOption((o) => o.setName("channel").setDescription("Channel to remove").setRequired(true)),
+  new SlashCommandBuilder().setName("listmutechannels").setDescription("List channels used for temp-mutes"),
+  new SlashCommandBuilder().setName("setwarnthreshold").setDescription("Set how many server warns trigger a temp-mute")
+    .addIntegerOption((o) => o.setName("count").setDescription("Number of warns (default 3)").setRequired(true).setMinValue(1).setMaxValue(10)),
+  new SlashCommandBuilder().setName("setchatmod")
+    .setDescription("Set the role + channel to ping when a 24-hour mute is applied")
+    .addRoleOption((o) => o.setName("role").setDescription("Chat mod role to ping").setRequired(true))
     .addChannelOption((o) => o.setName("channel").setDescription("Channel to post the alert in").setRequired(true)),
 ].map((cmd) => cmd.toJSON());
 
 // ─── Client ───────────────────────────────────────────────────────────────────
-const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages] });
+const client = new Client({
+  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages],
+});
 
 client.once(Events.ClientReady, async (c) => {
   logger.info({ tag: c.user.tag }, "Discord bot is online!");
@@ -431,420 +629,22 @@ client.once(Events.ClientReady, async (c) => {
     await rest.put(Routes.applicationCommands(c.user.id), { body: commands });
     logger.info("Slash commands registered globally.");
   } catch (err) { logger.error({ err }, "Failed to register slash commands"); }
+
   const cfg = loadConfig();
   if (!cfg.paused) await postScheduledMessage();
   startScheduler();
+
+  // Restore any active temp mutes after restart
+  const guild = c.guilds.cache.first();
+  if (guild) restoreMutes(guild).catch((err) => logger.error({ err }, "Failed to restore mutes"));
 });
 
 // ─── Interaction handler ──────────────────────────────────────────────────────
 client.on(Events.InteractionCreate, async (interaction: Interaction) => {
-  if (interaction.isChatInputCommand()) {
-    const { commandName } = interaction;
+  if (!interaction.isChatInputCommand()) {
+    if (!interaction.isModalSubmit()) return;
 
-    const HOSTING_ONLY = new Set([
-      "log", "announce", "setmessage", "settime",
-      "pause", "resume", "postnow", "addchannel", "removechannel", "setmpalert",
-    ]);
-    const MOD_ONLY = new Set([
-      "purge", "warn", "removewarn", "clearwarns",
-      "removestrike", "clearstrikes",
-    ]);
-
-    if (HOSTING_ONLY.has(commandName) && !hasHostingPerms(interaction)) {
-      await interaction.reply({ content: "❌ You need the **hosting perms** role to use this command.", ephemeral: true });
-      return;
-    }
-    if (MOD_ONLY.has(commandName) && !hasChatModPerms(interaction)) {
-      await interaction.reply({ content: "❌ You need the **chat moderator** role to use this command.", ephemeral: true });
-      return;
-    }
-
-    // ── Basic ──────────────────────────────────────────────────────────────────
-    if (commandName === "hello") {
-      await interaction.reply("Hi there! I am alive and so happy to be here!");
-
-    } else if (commandName === "ping") {
-      await interaction.reply(`Pong! Latency: ${client.ws.ping}ms`);
-
-    } else if (commandName === "help") {
-      await interaction.reply({
-        ephemeral: true,
-        content:
-          "**— Event Logs —**\n" +
-          "`/log` — Submit an event log\n" +
-          "`/loghistory` — View recent logs\n" +
-          "`/stats` — Participation stats\n" +
-          "`/hoststats name` — Full history for one person\n\n" +
-          "**— Warn System —**\n" +
-          "`/warn @user reason` — Issue a warn (auto-triggers strikes)\n" +
-          "`/warns @user` — View warns + strikes for a user\n" +
-          "`/removewarn @user` — Remove their most recent warn\n" +
-          "`/clearwarns @user` — Remove ALL warns for a user\n\n" +
-          "**— MP Strikes —**\n" +
-          "`/strikes @user` — View a user's MP strikes\n" +
-          "`/removestrike @user` — Remove their most recent strike\n" +
-          "`/clearstrikes @user` — Remove ALL strikes (clears punishment)\n" +
-          "`/setmpalert @role #channel` — Set punishment ping destination\n\n" +
-          "**— Moderation —**\n" +
-          "`/purge <count>` — Delete messages, skipping pinned\n\n" +
-          "**— Scheduling —**\n" +
-          "`/setmessage` · `/previewmessage` · `/postnow` · `/pause` · `/resume` · `/settime`\n\n" +
-          "**— Channels —**\n" +
-          "`/addchannel` · `/removechannel` · `/listchannels`\n\n" +
-          "**— Other —**\n" +
-          "`/announce` · `/ping` · `/hello`",
-      });
-
-    // ── Scheduling ─────────────────────────────────────────────────────────────
-    } else if (commandName === "previewmessage") {
-      await interaction.reply({ content: `**Current scheduled message:**\n\n${loadMessage()}`, ephemeral: true });
-
-    } else if (commandName === "postnow") {
-      await interaction.deferReply({ ephemeral: true });
-      await postScheduledMessage();
-      await interaction.editReply("✅ Message posted to all channels!");
-
-    } else if (commandName === "pause") {
-      const cfg = loadConfig();
-      if (cfg.paused) { await interaction.reply({ content: "Already paused.", ephemeral: true }); return; }
-      cfg.paused = true; saveConfig(cfg);
-      await interaction.reply({ content: "⏸️ Scheduled posts paused.", ephemeral: true });
-
-    } else if (commandName === "resume") {
-      const cfg = loadConfig();
-      if (!cfg.paused) { await interaction.reply({ content: "Already running.", ephemeral: true }); return; }
-      cfg.paused = false; saveConfig(cfg);
-      await interaction.reply({ content: "▶️ Scheduled posts resumed.", ephemeral: true });
-
-    } else if (commandName === "settime") {
-      const raw = interaction.options.getString("times", true).trim();
-      const cfg = loadConfig();
-      if (raw.toLowerCase() === "clear") {
-        cfg.scheduledTimes = []; cfg.lastPostedDates = {}; saveConfig(cfg); startScheduler();
-        await interaction.reply({ content: "✅ Cleared. Back to 6-hour interval.", ephemeral: true });
-      } else {
-        const times = raw.split(",").map((t) => t.trim());
-        const invalid = times.filter((t) => !/^\d{2}:\d{2}$/.test(t));
-        if (invalid.length) {
-          await interaction.reply({ content: `❌ Invalid: \`${invalid.join(", ")}\`. Use HH:MM e.g. \`09:00,21:00\`.`, ephemeral: true });
-        } else {
-          cfg.scheduledTimes = times; cfg.lastPostedDates = {}; saveConfig(cfg); startScheduler();
-          await interaction.reply({ content: `✅ Will post daily at **${times.join(", ")} UTC**.`, ephemeral: true });
-        }
-      }
-
-    } else if (commandName === "setmessage") {
-      const modal = new ModalBuilder().setCustomId("setmessage_modal").setTitle("Edit Scheduled Message");
-      modal.addComponents(new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
-        new TextInputBuilder().setCustomId("message_input").setLabel("New message")
-          .setStyle(TextInputStyle.Paragraph).setValue(loadMessage()).setMaxLength(2000).setRequired(true),
-      ));
-      await interaction.showModal(modal);
-
-    // ── Channels ───────────────────────────────────────────────────────────────
-    } else if (commandName === "listchannels") {
-      const ids = loadChannels(), cfg = loadConfig();
-      const timeInfo = cfg.scheduledTimes.length ? `Daily at **${cfg.scheduledTimes.join(", ")} UTC**` : `Every **6 hours**`;
-      const status = cfg.paused ? " ⏸️ (paused)" : "";
-      await interaction.reply({
-        content: ids.length
-          ? `**Posting ${timeInfo}${status}:**\n${ids.map((id) => `<#${id}>`).join("\n")}`
-          : "No channels configured. Use `/addchannel`.",
-        ephemeral: true,
-      });
-
-    } else if (commandName === "addchannel") {
-      const channel = interaction.options.getChannel("channel", true);
-      const ids = loadChannels();
-      if (ids.includes(channel.id)) {
-        await interaction.reply({ content: `<#${channel.id}> is already in the list.`, ephemeral: true });
-      } else {
-        ids.push(channel.id); saveChannels(ids);
-        await interaction.reply({ content: `✅ <#${channel.id}> added!`, ephemeral: true });
-      }
-
-    } else if (commandName === "removechannel") {
-      const channel = interaction.options.getChannel("channel", true);
-      const ids = loadChannels(), updated = ids.filter((id) => id !== channel.id);
-      if (updated.length === ids.length) {
-        await interaction.reply({ content: `<#${channel.id}> wasn't in the list.`, ephemeral: true });
-      } else {
-        saveChannels(updated);
-        await interaction.reply({ content: `✅ <#${channel.id}> removed.`, ephemeral: true });
-      }
-
-    // ── Event logs ─────────────────────────────────────────────────────────────
-    } else if (commandName === "log") {
-      const modal = new ModalBuilder().setCustomId("log_modal").setTitle("Submit Event Log");
-      modal.addComponents(
-        new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
-          new TextInputBuilder().setCustomId("host").setLabel("Host (your code-name)").setStyle(TextInputStyle.Short).setRequired(true),
-        ),
-        new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
-          new TextInputBuilder().setCustomId("event_type").setLabel("Event type (MISSION/HARDCORE/OPERATION/TRAINING)")
-            .setStyle(TextInputStyle.Short).setRequired(true),
-        ),
-        new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
-          new TextInputBuilder().setCustomId("attendees").setLabel("Attendees (comma-separated names)")
-            .setStyle(TextInputStyle.Short).setRequired(true).setPlaceholder("Alpha, Bravo, Charlie"),
-        ),
-        new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
-          new TextInputBuilder().setCustomId("feedback").setLabel("Feedback").setStyle(TextInputStyle.Paragraph).setRequired(true),
-        ),
-      );
-      await interaction.showModal(modal);
-
-    } else if (commandName === "loghistory") {
-      const count = Math.min(interaction.options.getInteger("count") ?? 5, 10);
-      const logs = loadLogs();
-      if (!logs.length) {
-        await interaction.reply({ content: "No event logs yet.", ephemeral: true });
-      } else {
-        const recent = logs.slice(-count).reverse();
-        const lines = recent.map((l) => {
-          const date = new Date(l.timestamp).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
-          const n = l.attendeeCount ?? l.attendeeList?.length ?? 0;
-          return `**${date}** — **${l.eventType}** hosted by **${l.host}** · ${n} attendee${n !== 1 ? "s" : ""}\nAttendees: ${l.attendees}\nFeedback: ${l.feedback}`;
-        });
-        await interaction.reply({ content: `**Last ${recent.length} log(s):**\n\n${lines.join("\n\n")}`, ephemeral: true });
-      }
-
-    } else if (commandName === "stats") {
-      const logs = loadLogs();
-      if (!logs.length) {
-        await interaction.reply({ content: "No event logs yet.", ephemeral: true });
-      } else {
-        const typeCounts: Record<string, number> = {};
-        const personHosted: Record<string, number> = {};
-        const personAttended: Record<string, number> = {};
-        const personTotal: Record<string, number> = {};
-        for (const l of logs) {
-          const type = l.eventType.toUpperCase();
-          typeCounts[type] = (typeCounts[type] ?? 0) + 1;
-          const host = l.host.trim();
-          personHosted[host] = (personHosted[host] ?? 0) + 1;
-          personTotal[host]  = (personTotal[host] ?? 0) + 1;
-          for (const a of (l.attendeeList ?? [])) {
-            const name = a.trim();
-            personAttended[name] = (personAttended[name] ?? 0) + 1;
-            if (name.toLowerCase() !== host.toLowerCase()) personTotal[name] = (personTotal[name] ?? 0) + 1;
-          }
-        }
-        const total = logs.reduce((s, l) => s + (l.attendeeCount ?? 0), 0);
-        const typeLines = Object.entries(typeCounts).sort((a, b) => b[1] - a[1]).map(([t, n]) => `  **${t}**: ${n}`);
-        const partLines = Object.entries(personTotal).sort((a, b) => b[1] - a[1]).slice(0, 15).map(([name, n]) => {
-          const h = personHosted[name] ?? 0, att = personAttended[name] ?? 0;
-          const parts: string[] = [];
-          if (h) parts.push(`${h} hosted`);
-          if (att) parts.push(`${att} attended`);
-          return `  **${name}**: ${n} event${n !== 1 ? "s" : ""} (${parts.join(", ")})`;
-        });
-        await interaction.reply({
-          content: [
-            `**📊 Event Stats — ${logs.length} total · ${total} total attendees**`,
-            `\n**By type:**\n${typeLines.join("\n")}`,
-            `\n**Participation (hosted + attended):**\n${partLines.join("\n") || "  None yet"}`,
-          ].join("\n"),
-          ephemeral: true,
-        });
-      }
-
-    } else if (commandName === "hoststats") {
-      const name = interaction.options.getString("name", true).trim();
-      const nl = name.toLowerCase();
-      const logs = loadLogs();
-      const hosted   = logs.filter((l) => l.host.toLowerCase() === nl);
-      const attended = logs.filter((l) => l.host.toLowerCase() !== nl && (l.attendeeList ?? []).some((a) => a.toLowerCase() === nl));
-      if (!hosted.length && !attended.length) {
-        await interaction.reply({ content: `No events found for **${name}**. Check spelling — capitalisation doesn't matter.`, ephemeral: true });
-        return;
-      }
-      const total = hosted.length + attended.length;
-      const typeCounts: Record<string, number> = {};
-      for (const l of [...hosted, ...attended]) typeCounts[l.eventType] = (typeCounts[l.eventType] ?? 0) + 1;
-      const typeBreakdown = Object.entries(typeCounts).sort((a, b) => b[1] - a[1]).map(([t, n]) => `${t}: ${n}`).join(" · ");
-      const fmtHosted   = hosted.slice(-5).reverse().map((l) => `  ${new Date(l.timestamp).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" })} — **${l.eventType}** (${l.attendeeCount ?? 0} attendees)`);
-      const fmtAttended = attended.slice(-5).reverse().map((l) => `  ${new Date(l.timestamp).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" })} — **${l.eventType}** hosted by ${l.host}`);
-      await interaction.reply({
-        content: [
-          `**📋 Stats for ${name} — ${total} event${total !== 1 ? "s" : ""} total**`,
-          typeBreakdown,
-          `\n**Hosted (${hosted.length}):**`, fmtHosted.join("\n") || "  None",
-          `\n**Attended (${attended.length}):**`, fmtAttended.join("\n") || "  None",
-        ].join("\n"),
-        ephemeral: true,
-      });
-
-    // ── Purge ──────────────────────────────────────────────────────────────────
-    } else if (commandName === "purge") {
-      const count = interaction.options.getInteger("count", true);
-      const channel = interaction.channel;
-      if (!channel?.isTextBased()) {
-        await interaction.reply({ content: "❌ Text channels only.", ephemeral: true }); return;
-      }
-      await interaction.deferReply({ ephemeral: true });
-      const fetched = await channel.messages.fetch({ limit: count });
-      const deletable = fetched.filter((m) => !m.pinned);
-      if (!deletable.size) { await interaction.editReply("Nothing to delete — all messages are pinned."); return; }
-      const deleted = await (channel as TextChannel).bulkDelete(deletable, true);
-      const skipped = fetched.size - deleted.size;
-      const msg = [`✅ Deleted **${deleted.size}** message${deleted.size !== 1 ? "s" : ""}.`];
-      if (skipped) msg.push(`Skipped **${skipped}** (pinned or older than 14 days).`);
-      await interaction.editReply(msg.join(" "));
-      logger.info({ channelId: channel.id, deleted: deleted.size, skipped }, "Purge completed");
-
-    // ── Warn system ────────────────────────────────────────────────────────────
-    } else if (commandName === "warn") {
-      const target = interaction.options.getUser("user", true);
-      const reason = interaction.options.getString("reason", true);
-
-      if (isInPunishment(target.id)) {
-        await interaction.reply({
-          content: `❌ **${target.tag}** is currently in punishment (3 MP strikes). Resolve their punishment before issuing more warns.`,
-          ephemeral: true,
-        });
-        return;
-      }
-
-      await interaction.deferReply({ ephemeral: true });
-      const result = await issueWarn(target.id, target.tag, reason, interaction.user.tag);
-      const activeWarns   = getActiveWarns(target.id);
-      const activeStrikes = getActiveStrikes(target.id);
-
-      // DM the user
-      try {
-        let dm = `⚠️ You have received a warning in **${interaction.guild?.name ?? "the server"}**.\n` +
-          `**Reason:** ${reason}\n**Issued by:** ${interaction.user.tag}\n\n` +
-          `Active warnings this week: **${activeWarns.length}** · MP Strikes: **${activeStrikes.length}**`;
-        if (result.newStrike) dm += `\n\n🚨 This warn triggered **MP Strike #${result.newStrike.strikeNumber}** (${result.newStrike.reason}).`;
-        if (result.punishmentTriggered) dm += `\n\n🔴 You now have **3 MP strikes** and are in **punishment**. No further warns or strikes can be issued until it is resolved.`;
-        dm += "\n\nWarnings reset after 7 days. MP Strikes must be manually removed.";
-        await target.send(dm);
-      } catch { /* DMs closed */ }
-
-      // Mod reply
-      const lines = [
-        `⚠️ **${target.tag}** warned — *${reason}*`,
-        `Warnings this week: **${activeWarns.length}** · MP Strikes: **${activeStrikes.length}**`,
-      ];
-      if (result.newStrike) lines.push(`🚨 Auto-triggered **MP Strike #${result.newStrike.strikeNumber}** — ${result.newStrike.reason}`);
-      if (result.punishmentTriggered) lines.push(`🔴 **3 strikes reached — punishment mode active.** MP alert has been posted.`);
-
-      logger.info({ userId: target.id, reason, newStrike: result.newStrike?.strikeNumber }, "Warn issued");
-      await interaction.editReply(lines.join("\n"));
-
-    } else if (commandName === "warns") {
-      const target = interaction.options.getUser("user", true);
-      const activeWarns   = getActiveWarns(target.id);
-      const activeStrikes = getActiveStrikes(target.id);
-      const punishment    = isInPunishment(target.id);
-
-      const header = punishment
-        ? `🔴 **${target.tag} — IN PUNISHMENT** (${activeStrikes.length} MP strikes)`
-        : `**${target.tag}** — ${activeWarns.length} warn${activeWarns.length !== 1 ? "s" : ""} · ${activeStrikes.length} strike${activeStrikes.length !== 1 ? "s" : ""}`;
-
-      const warnLines = activeWarns.map((w, i) => {
-        const date = new Date(w.timestamp).toLocaleDateString("en-GB", { day: "2-digit", month: "short" });
-        const daysLeft = Math.ceil((WARN_TTL_MS - (Date.now() - new Date(w.timestamp).getTime())) / 86_400_000);
-        return `  **W${i + 1}.** ${w.reason} — by ${w.issuedBy} on ${date} (expires ${daysLeft}d)`;
-      });
-
-      const strikeLines = activeStrikes.map((s) => {
-        const date = new Date(s.timestamp).toLocaleDateString("en-GB", { day: "2-digit", month: "short" });
-        return `  **Strike ${s.strikeNumber}.** ${s.reason} — ${date}`;
-      });
-
-      const parts = [header];
-      if (warnLines.length) parts.push(`\n**Warns (reset weekly):**\n${warnLines.join("\n")}`);
-      if (strikeLines.length) parts.push(`\n**MP Strikes (manual removal only):**\n${strikeLines.join("\n")}`);
-      if (!warnLines.length && !strikeLines.length) parts.push("\nNo active warns or strikes.");
-
-      await interaction.reply({ content: parts.join("\n"), ephemeral: true });
-
-    } else if (commandName === "removewarn") {
-      const target = interaction.options.getUser("user", true);
-      const removed = removeLatestWarn(target.id);
-      await interaction.reply({
-        content: removed
-          ? `✅ Removed warn from **${target.tag}**: *${removed.reason}*`
-          : `**${target.tag}** has no active warnings to remove.`,
-        ephemeral: true,
-      });
-
-    } else if (commandName === "clearwarns") {
-      const target = interaction.options.getUser("user", true);
-      const n = clearAllWarns(target.id);
-      await interaction.reply({
-        content: n > 0 ? `✅ Cleared **${n}** warning${n !== 1 ? "s" : ""} for **${target.tag}**.` : `**${target.tag}** had no warnings to clear.`,
-        ephemeral: true,
-      });
-
-    // ── MP Strike system ───────────────────────────────────────────────────────
-    } else if (commandName === "strikes") {
-      const target = interaction.options.getUser("user", true);
-      const strikes = getActiveStrikes(target.id);
-      const punishment = isInPunishment(target.id);
-      if (!strikes.length) {
-        await interaction.reply({ content: `**${target.tag}** has no MP strikes.`, ephemeral: true });
-      } else {
-        const lines = strikes
-          .sort((a, b) => a.strikeNumber - b.strikeNumber)
-          .map((s) => {
-            const date = new Date(s.timestamp).toLocaleDateString("en-GB", { day: "2-digit", month: "short" });
-            return `  **Strike ${s.strikeNumber}** — ${s.reason} (${date})`;
-          });
-        const status = punishment ? "🔴 **IN PUNISHMENT**" : "";
-        await interaction.reply({
-          content: `**${target.tag} — ${strikes.length} MP strike${strikes.length !== 1 ? "s" : ""}** ${status}\n${lines.join("\n")}`,
-          ephemeral: true,
-        });
-      }
-
-    } else if (commandName === "removestrike") {
-      const target = interaction.options.getUser("user", true);
-      const removed = removeLatestStrike(target.id);
-      const remaining = getActiveStrikes(target.id).length;
-      await interaction.reply({
-        content: removed
-          ? `✅ Removed Strike #${removed.strikeNumber} from **${target.tag}**. Remaining strikes: **${remaining}**` +
-            (remaining < 3 ? " — punishment lifted." : "")
-          : `**${target.tag}** has no MP strikes to remove.`,
-        ephemeral: true,
-      });
-
-    } else if (commandName === "clearstrikes") {
-      const target = interaction.options.getUser("user", true);
-      const n = clearAllStrikes(target.id);
-      await interaction.reply({
-        content: n > 0
-          ? `✅ Cleared **${n}** MP strike${n !== 1 ? "s" : ""} for **${target.tag}**. Punishment lifted.`
-          : `**${target.tag}** had no MP strikes to clear.`,
-        ephemeral: true,
-      });
-
-    } else if (commandName === "setmpalert") {
-      const role    = interaction.options.getRole("role", true);
-      const channel = interaction.options.getChannel("channel", true);
-      const cfg = loadConfig();
-      cfg.mpAlertRoleId    = role.id;
-      cfg.mpAlertChannelId = channel.id;
-      saveConfig(cfg);
-      await interaction.reply({
-        content: `✅ MP alert set — will ping <@&${role.id}> in <#${channel.id}> when a user reaches 3 strikes.`,
-        ephemeral: true,
-      });
-
-    // ── Announce ───────────────────────────────────────────────────────────────
-    } else if (commandName === "announce") {
-      const modal = new ModalBuilder().setCustomId("announce_modal").setTitle("Announce to All Channels");
-      modal.addComponents(new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
-        new TextInputBuilder().setCustomId("announce_text").setLabel("Message")
-          .setStyle(TextInputStyle.Paragraph).setMaxLength(2000).setRequired(true),
-      ));
-      await interaction.showModal(modal);
-    }
-
-  } else if (interaction.isModalSubmit()) {
+    // ── Modal handlers ──────────────────────────────────────────────────────
     if (interaction.customId === "setmessage_modal") {
       saveMessage(interaction.fields.getTextInputValue("message_input"));
       await interaction.reply({ content: "✅ Message updated!", ephemeral: true });
@@ -860,16 +660,465 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
       const attendees = interaction.fields.getTextInputValue("attendees");
       const feedback  = interaction.fields.getTextInputValue("feedback");
       const attendeeList = attendees.split(",").map((a) => a.trim()).filter(Boolean);
-      appendLog({
-        id: Date.now().toString(), timestamp: new Date().toISOString(),
-        host, eventType, attendees, attendeeList, attendeeCount: attendeeList.length,
-        feedback, submittedBy: interaction.user.tag,
-      });
-      await postToChannels(
-        `**Host**: ${host}\n**Event type:** ${eventType}\n**Attendees:** ${attendees}\n**Feedback:** ${feedback}\n\n|| <@&1514024607001084107> ||`,
-      );
+      appendLog({ id: Date.now().toString(), timestamp: new Date().toISOString(), host, eventType, attendees, attendeeList, attendeeCount: attendeeList.length, feedback, submittedBy: interaction.user.tag });
+      await postToChannels(`**Host**: ${host}\n**Event type:** ${eventType}\n**Attendees:** ${attendees}\n**Feedback:** ${feedback}\n\n|| <@&1514024607001084107> ||`);
       await interaction.reply({ content: "✅ Event log posted!", ephemeral: true });
     }
+    return;
+  }
+
+  const { commandName } = interaction;
+
+  // ── Permission gates ──────────────────────────────────────────────────────
+  const HOSTING_ONLY = new Set([
+    "log", "announce", "setmessage", "settime", "pause", "resume", "postnow",
+    "addchannel", "removechannel", "setstrikeconfig", "setstrikeissuer",
+    "addmutechannel", "removemutechannel", "setwarnthreshold", "setchatmod",
+  ]);
+  const MOD_ONLY = new Set([
+    "purge", "warn", "removewarn", "clearwarns",
+    "removestrike", "clearstrikes",
+    "serverwarn", "removechatstrike",
+  ]);
+  // addstrike has its own role check below
+
+  if (HOSTING_ONLY.has(commandName) && !hasHostingPerms(interaction)) {
+    await interaction.reply({ content: "❌ You need the **hosting perms** role.", ephemeral: true }); return;
+  }
+  if (MOD_ONLY.has(commandName) && !hasChatModPerms(interaction)) {
+    await interaction.reply({ content: "❌ You need the **chat moderator** role.", ephemeral: true }); return;
+  }
+
+  // ── Basic ─────────────────────────────────────────────────────────────────
+  if (commandName === "hello") {
+    await interaction.reply("Hi there! I am alive and so happy to be here!");
+
+  } else if (commandName === "ping") {
+    await interaction.reply(`Pong! Latency: ${client.ws.ping}ms`);
+
+  } else if (commandName === "help") {
+    await interaction.reply({
+      ephemeral: true,
+      content:
+        "**— Event Logs —**\n" +
+        "`/log` · `/loghistory` · `/stats` · `/hoststats name`\n\n" +
+        "**— MP Warn System —**\n" +
+        "`/warn @user reason` — MP warn (auto-triggers strikes at thresholds)\n" +
+        "`/warns @user` — View MP warns + strikes\n" +
+        "`/removewarn @user` · `/clearwarns @user`\n" +
+        "`/warnlog @user` — Full audit trail (all-time)\n\n" +
+        "**— MP Strikes —**\n" +
+        "`/strikes @user` — View MP strikes\n" +
+        "`/addstrike @user reason` — Manually issue a strike (restricted role)\n" +
+        "`/removestrike @user` · `/clearstrikes @user`\n\n" +
+        "**— Server Warn / Temp-Mute —**\n" +
+        "`/serverwarn @user reason [message_id]` — Issue a server (chat) warning\n" +
+        "`/serverwarns @user` — View server warns + chat strikes\n" +
+        "`/removechatstrike @user`\n" +
+        "> **Auto:** reaching the warn threshold → 6hr mute + chat strike\n" +
+        "> **Auto:** warns while having a recent chat strike → 24hr mute + chat mod ping\n\n" +
+        "**— Moderation —**\n" +
+        "`/purge <count>`\n\n" +
+        "**— Setup (hosting perms) —**\n" +
+        "`/setstrikeconfig 1|2|3 @role #channel` — Per-strike ping config\n" +
+        "`/setstrikeissuer @role` — Who can use /addstrike\n" +
+        "`/addmutechannel #channel` · `/removemutechannel #channel` · `/listmutechannels`\n" +
+        "`/setwarnthreshold <number>` — Server warns before temp-mute (default 3)\n" +
+        "`/setchatmod @role #channel` — 24hr mute ping config\n\n" +
+        "**— Scheduling —**\n" +
+        "`/setmessage` · `/previewmessage` · `/postnow` · `/pause` · `/resume` · `/settime`\n\n" +
+        "**— Channels —**\n" +
+        "`/addchannel` · `/removechannel` · `/listchannels` · `/announce`",
+    });
+
+  // ── Scheduling ────────────────────────────────────────────────────────────
+  } else if (commandName === "previewmessage") {
+    await interaction.reply({ content: `**Current scheduled message:**\n\n${loadMessage()}`, ephemeral: true });
+
+  } else if (commandName === "postnow") {
+    await interaction.deferReply({ ephemeral: true });
+    await postScheduledMessage();
+    await interaction.editReply("✅ Message posted to all channels!");
+
+  } else if (commandName === "pause") {
+    const cfg = loadConfig(); if (cfg.paused) { await interaction.reply({ content: "Already paused.", ephemeral: true }); return; }
+    cfg.paused = true; saveConfig(cfg);
+    await interaction.reply({ content: "⏸️ Paused.", ephemeral: true });
+
+  } else if (commandName === "resume") {
+    const cfg = loadConfig(); if (!cfg.paused) { await interaction.reply({ content: "Already running.", ephemeral: true }); return; }
+    cfg.paused = false; saveConfig(cfg);
+    await interaction.reply({ content: "▶️ Resumed.", ephemeral: true });
+
+  } else if (commandName === "settime") {
+    const raw = interaction.options.getString("times", true).trim(), cfg = loadConfig();
+    if (raw.toLowerCase() === "clear") {
+      cfg.scheduledTimes = []; cfg.lastPostedDates = {}; saveConfig(cfg); startScheduler();
+      await interaction.reply({ content: "✅ Back to 6-hour interval.", ephemeral: true });
+    } else {
+      const times = raw.split(",").map((t) => t.trim());
+      const invalid = times.filter((t) => !/^\d{2}:\d{2}$/.test(t));
+      if (invalid.length) { await interaction.reply({ content: `❌ Invalid: \`${invalid.join(", ")}\`. Use HH:MM.`, ephemeral: true }); return; }
+      cfg.scheduledTimes = times; cfg.lastPostedDates = {}; saveConfig(cfg); startScheduler();
+      await interaction.reply({ content: `✅ Daily at **${times.join(", ")} UTC**.`, ephemeral: true });
+    }
+
+  } else if (commandName === "setmessage") {
+    const modal = new ModalBuilder().setCustomId("setmessage_modal").setTitle("Edit Scheduled Message");
+    modal.addComponents(new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
+      new TextInputBuilder().setCustomId("message_input").setLabel("New message")
+        .setStyle(TextInputStyle.Paragraph).setValue(loadMessage()).setMaxLength(2000).setRequired(true),
+    ));
+    await interaction.showModal(modal);
+
+  // ── Channels ──────────────────────────────────────────────────────────────
+  } else if (commandName === "listchannels") {
+    const ids = loadChannels(), cfg = loadConfig();
+    const timeInfo = cfg.scheduledTimes.length ? `Daily at **${cfg.scheduledTimes.join(", ")} UTC**` : `Every **6 hours**`;
+    await interaction.reply({ content: ids.length ? `**Posting ${timeInfo}${cfg.paused ? " ⏸️" : ""}:**\n${ids.map((id) => `<#${id}>`).join("\n")}` : "No channels configured.", ephemeral: true });
+
+  } else if (commandName === "addchannel") {
+    const ch = interaction.options.getChannel("channel", true), ids = loadChannels();
+    if (ids.includes(ch.id)) { await interaction.reply({ content: `<#${ch.id}> is already in the list.`, ephemeral: true }); return; }
+    ids.push(ch.id); saveChannels(ids);
+    await interaction.reply({ content: `✅ <#${ch.id}> added!`, ephemeral: true });
+
+  } else if (commandName === "removechannel") {
+    const ch = interaction.options.getChannel("channel", true), ids = loadChannels();
+    const updated = ids.filter((id) => id !== ch.id);
+    if (updated.length === ids.length) { await interaction.reply({ content: `<#${ch.id}> wasn't in the list.`, ephemeral: true }); return; }
+    saveChannels(updated);
+    await interaction.reply({ content: `✅ <#${ch.id}> removed.`, ephemeral: true });
+
+  // ── Event logs ────────────────────────────────────────────────────────────
+  } else if (commandName === "log") {
+    const modal = new ModalBuilder().setCustomId("log_modal").setTitle("Submit Event Log");
+    modal.addComponents(
+      new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
+        new TextInputBuilder().setCustomId("host").setLabel("Host (code-name)").setStyle(TextInputStyle.Short).setRequired(true)),
+      new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
+        new TextInputBuilder().setCustomId("event_type").setLabel("Event type (MISSION/HARDCORE/OPERATION/TRAINING)").setStyle(TextInputStyle.Short).setRequired(true)),
+      new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
+        new TextInputBuilder().setCustomId("attendees").setLabel("Attendees (comma-separated)").setStyle(TextInputStyle.Short).setRequired(true).setPlaceholder("Alpha, Bravo, Charlie")),
+      new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
+        new TextInputBuilder().setCustomId("feedback").setLabel("Feedback").setStyle(TextInputStyle.Paragraph).setRequired(true)),
+    );
+    await interaction.showModal(modal);
+
+  } else if (commandName === "loghistory") {
+    const n = Math.min(interaction.options.getInteger("count") ?? 5, 10), logs = loadLogs();
+    if (!logs.length) { await interaction.reply({ content: "No event logs yet.", ephemeral: true }); return; }
+    const recent = logs.slice(-n).reverse();
+    const lines = recent.map((l) => {
+      const date = new Date(l.timestamp).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+      return `**${date}** — **${l.eventType}** by **${l.host}** · ${l.attendeeCount ?? 0} attendees\nAttendees: ${l.attendees}\nFeedback: ${l.feedback}`;
+    });
+    await interaction.reply({ content: `**Last ${recent.length} log(s):**\n\n${lines.join("\n\n")}`, ephemeral: true });
+
+  } else if (commandName === "stats") {
+    const logs = loadLogs();
+    if (!logs.length) { await interaction.reply({ content: "No event logs yet.", ephemeral: true }); return; }
+    const typeCounts: Record<string, number> = {};
+    const personHosted: Record<string, number> = {}, personAttended: Record<string, number> = {}, personTotal: Record<string, number> = {};
+    for (const l of logs) {
+      const type = l.eventType.toUpperCase(); typeCounts[type] = (typeCounts[type] ?? 0) + 1;
+      const host = l.host.trim(); personHosted[host] = (personHosted[host] ?? 0) + 1; personTotal[host] = (personTotal[host] ?? 0) + 1;
+      for (const a of (l.attendeeList ?? [])) {
+        const name = a.trim(); personAttended[name] = (personAttended[name] ?? 0) + 1;
+        if (name.toLowerCase() !== host.toLowerCase()) personTotal[name] = (personTotal[name] ?? 0) + 1;
+      }
+    }
+    const total = logs.reduce((s, l) => s + (l.attendeeCount ?? 0), 0);
+    const typeLines = Object.entries(typeCounts).sort((a, b) => b[1] - a[1]).map(([t, n]) => `  **${t}**: ${n}`);
+    const partLines = Object.entries(personTotal).sort((a, b) => b[1] - a[1]).slice(0, 15).map(([name, n]) => {
+      const h = personHosted[name] ?? 0, att = personAttended[name] ?? 0, parts: string[] = [];
+      if (h) parts.push(`${h} hosted`); if (att) parts.push(`${att} attended`);
+      return `  **${name}**: ${n} event${n !== 1 ? "s" : ""} (${parts.join(", ")})`;
+    });
+    await interaction.reply({ content: [`**📊 ${logs.length} events · ${total} total attendees**`, `\n**By type:**\n${typeLines.join("\n")}`, `\n**Participation:**\n${partLines.join("\n") || "  None yet"}`].join("\n"), ephemeral: true });
+
+  } else if (commandName === "hoststats") {
+    const name = interaction.options.getString("name", true).trim(), nl = name.toLowerCase(), logs = loadLogs();
+    const hosted = logs.filter((l) => l.host.toLowerCase() === nl);
+    const attended = logs.filter((l) => l.host.toLowerCase() !== nl && (l.attendeeList ?? []).some((a) => a.toLowerCase() === nl));
+    if (!hosted.length && !attended.length) { await interaction.reply({ content: `No events found for **${name}**.`, ephemeral: true }); return; }
+    const total = hosted.length + attended.length;
+    const typeCounts: Record<string, number> = {};
+    for (const l of [...hosted, ...attended]) typeCounts[l.eventType] = (typeCounts[l.eventType] ?? 0) + 1;
+    const typeBreakdown = Object.entries(typeCounts).sort((a, b) => b[1] - a[1]).map(([t, n]) => `${t}: ${n}`).join(" · ");
+    const fmtDate = (l: EventLog) => new Date(l.timestamp).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+    const fmtHosted = hosted.slice(-5).reverse().map((l) => `  ${fmtDate(l)} — **${l.eventType}** (${l.attendeeCount ?? 0} attendees)`);
+    const fmtAttended = attended.slice(-5).reverse().map((l) => `  ${fmtDate(l)} — **${l.eventType}** hosted by ${l.host}`);
+    await interaction.reply({ content: [`**📋 ${name} — ${total} event${total !== 1 ? "s" : ""} total**`, typeBreakdown, `\n**Hosted (${hosted.length}):**`, fmtHosted.join("\n") || "  None", `\n**Attended (${attended.length}):**`, fmtAttended.join("\n") || "  None"].join("\n"), ephemeral: true });
+
+  // ── Purge ─────────────────────────────────────────────────────────────────
+  } else if (commandName === "purge") {
+    const count = interaction.options.getInteger("count", true), channel = interaction.channel;
+    if (!channel?.isTextBased()) { await interaction.reply({ content: "❌ Text channels only.", ephemeral: true }); return; }
+    await interaction.deferReply({ ephemeral: true });
+    const fetched = await channel.messages.fetch({ limit: count }), deletable = fetched.filter((m) => !m.pinned);
+    if (!deletable.size) { await interaction.editReply("Nothing to delete — all messages are pinned."); return; }
+    const deleted = await (channel as TextChannel).bulkDelete(deletable, true), skipped = fetched.size - deleted.size;
+    await interaction.editReply(`✅ Deleted **${deleted.size}** message${deleted.size !== 1 ? "s" : ""}` + (skipped ? `. Skipped **${skipped}** (pinned/old).` : "."));
+    logger.info({ channelId: channel.id, deleted: deleted.size, skipped }, "Purge");
+
+  // ── MP Warn commands ──────────────────────────────────────────────────────
+  } else if (commandName === "warn") {
+    const target = interaction.options.getUser("user", true);
+    const reason = interaction.options.getString("reason", true);
+    if (isInMPPunishment(target.id)) {
+      await interaction.reply({ content: `❌ **${target.tag}** is in punishment (3 MP strikes). Resolve their punishment first.`, ephemeral: true }); return;
+    }
+    await interaction.deferReply({ ephemeral: true });
+    const result = await issueMPWarn(target.id, target.tag, reason, interaction.user.tag);
+    const activeWarns = getActiveMPWarns(target.id), activeStrikes = getActiveMPStrikes(target.id);
+    try {
+      let dm = `⚠️ You have received an MP warning in **${interaction.guild?.name ?? "the server"}**.\n**Reason:** ${reason}\n**Issued by:** ${interaction.user.tag}\n\nActive warns this week: **${activeWarns.length}** · MP Strikes: **${activeStrikes.length}**`;
+      if (result.newStrike) dm += `\n\n🚨 This triggered **MP Strike #${result.newStrike.strikeNumber}** — ${result.newStrike.reason}`;
+      if (result.punishmentTriggered) dm += `\n\n🔴 You now have **3 MP strikes** and are in punishment. No further warns/strikes until resolved.`;
+      dm += "\n\nWarns reset after 7 days. MP Strikes must be manually removed.";
+      await target.send(dm);
+    } catch { /* DMs closed */ }
+    const lines = [`⚠️ **${target.tag}** warned — *${reason}*`, `Warns this week: **${activeWarns.length}** · MP Strikes: **${activeStrikes.length}**`];
+    if (result.newStrike) lines.push(`🚨 Auto-triggered **MP Strike #${result.newStrike.strikeNumber}** — ${result.newStrike.reason}`);
+    if (result.punishmentTriggered) lines.push(`🔴 **3 strikes — punishment active.** Alert posted.`);
+    await interaction.editReply(lines.join("\n"));
+
+  } else if (commandName === "warns") {
+    const target = interaction.options.getUser("user", true);
+    const activeWarns = getActiveMPWarns(target.id), activeStrikes = getActiveMPStrikes(target.id);
+    const punishment = isInMPPunishment(target.id);
+    const header = punishment ? `🔴 **${target.tag} — IN PUNISHMENT** (${activeStrikes.length} MP strikes)` : `**${target.tag}** — ${activeWarns.length} warn${activeWarns.length !== 1 ? "s" : ""} · ${activeStrikes.length} strike${activeStrikes.length !== 1 ? "s" : ""}`;
+    const warnLines = activeWarns.map((w, i) => {
+      const date = new Date(w.timestamp).toLocaleDateString("en-GB", { day: "2-digit", month: "short" });
+      const daysLeft = Math.ceil((MP_WARN_TTL_MS - (Date.now() - new Date(w.timestamp).getTime())) / 86_400_000);
+      return `  **W${i + 1}.** ${w.reason} — by ${w.issuedBy} on ${date} (expires ${daysLeft}d)`;
+    });
+    const strikeLines = activeStrikes.sort((a, b) => a.strikeNumber - b.strikeNumber).map((s) => {
+      const date = new Date(s.timestamp).toLocaleDateString("en-GB", { day: "2-digit", month: "short" });
+      return `  **Strike ${s.strikeNumber}.** ${s.reason} — ${date}`;
+    });
+    const parts = [header];
+    if (warnLines.length) parts.push(`\n**Warns (reset weekly):**\n${warnLines.join("\n")}`);
+    if (strikeLines.length) parts.push(`\n**MP Strikes:**\n${strikeLines.join("\n")}`);
+    if (!warnLines.length && !strikeLines.length) parts.push("\nNo active warns or strikes.");
+    await interaction.reply({ content: parts.join("\n"), ephemeral: true });
+
+  } else if (commandName === "removewarn") {
+    const target = interaction.options.getUser("user", true), removed = removeLatestMPWarn(target.id);
+    await interaction.reply({ content: removed ? `✅ Removed warn from **${target.tag}**: *${removed.reason}*` : `**${target.tag}** has no active warns.`, ephemeral: true });
+
+  } else if (commandName === "clearwarns") {
+    const target = interaction.options.getUser("user", true), n = clearAllMPWarns(target.id);
+    await interaction.reply({ content: n > 0 ? `✅ Cleared **${n}** MP warn${n !== 1 ? "s" : ""} for **${target.tag}**.` : `**${target.tag}** had no warns.`, ephemeral: true });
+
+  // ── MP Strike commands ────────────────────────────────────────────────────
+  } else if (commandName === "strikes") {
+    const target = interaction.options.getUser("user", true), strikes = getActiveMPStrikes(target.id);
+    if (!strikes.length) { await interaction.reply({ content: `**${target.tag}** has no MP strikes.`, ephemeral: true }); return; }
+    const lines = strikes.sort((a, b) => a.strikeNumber - b.strikeNumber).map((s) => {
+      const date = new Date(s.timestamp).toLocaleDateString("en-GB", { day: "2-digit", month: "short" });
+      return `  **Strike ${s.strikeNumber}** — ${s.reason} (${date}) [by ${s.issuedBy}]`;
+    });
+    await interaction.reply({ content: `**${target.tag} — ${strikes.length} MP strike${strikes.length !== 1 ? "s" : ""}** ${isInMPPunishment(target.id) ? "🔴 IN PUNISHMENT" : ""}\n${lines.join("\n")}`, ephemeral: true });
+
+  } else if (commandName === "addstrike") {
+    if (!hasStrikeIssuerPerms(interaction)) {
+      await interaction.reply({ content: "❌ You don't have permission to manually issue MP strikes.", ephemeral: true }); return;
+    }
+    const target = interaction.options.getUser("user", true), reason = interaction.options.getString("reason", true);
+    if (isInMPPunishment(target.id)) {
+      await interaction.reply({ content: `❌ **${target.tag}** is already in punishment.`, ephemeral: true }); return;
+    }
+    await interaction.deferReply({ ephemeral: true });
+    const existing = getActiveMPStrikes(target.id), nextNumber = existing.length + 1;
+    const strike: MPStrike = { id: `mps_${Date.now()}`, userId: target.id, username: target.tag, strikeNumber: nextNumber, reason, issuedBy: interaction.user.tag, timestamp: new Date().toISOString() };
+    addMPStrike(strike);
+    await sendMPStrikeAlert(target.id, target.tag, nextNumber, reason);
+    const punishment = getActiveMPStrikes(target.id).length >= 3;
+    try {
+      await target.send(`🚨 You have received **MP Strike #${nextNumber}** in **${interaction.guild?.name ?? "the server"}**.\n**Reason:** ${reason}\n**Issued by:** ${interaction.user.tag}` + (punishment ? "\n\n🔴 You are now in **punishment mode**." : ""));
+    } catch { /* DMs closed */ }
+    await interaction.editReply(`🚨 Issued **Strike #${nextNumber}** to **${target.tag}** — *${reason}*` + (punishment ? "\n🔴 Now in punishment." : ""));
+
+  } else if (commandName === "removestrike") {
+    const target = interaction.options.getUser("user", true), removed = removeLatestMPStrike(target.id);
+    const remaining = getActiveMPStrikes(target.id).length;
+    await interaction.reply({ content: removed ? `✅ Removed Strike #${removed.strikeNumber} from **${target.tag}**. Remaining: **${remaining}**` + (remaining < 3 ? " — punishment lifted." : "") : `**${target.tag}** has no MP strikes.`, ephemeral: true });
+
+  } else if (commandName === "clearstrikes") {
+    const target = interaction.options.getUser("user", true), n = clearAllMPStrikes(target.id);
+    await interaction.reply({ content: n > 0 ? `✅ Cleared **${n}** MP strike${n !== 1 ? "s" : ""} for **${target.tag}**. Punishment lifted.` : `**${target.tag}** had no strikes.`, ephemeral: true });
+
+  // ── Warn log (full audit trail) ───────────────────────────────────────────
+  } else if (commandName === "warnlog") {
+    const target = interaction.options.getUser("user", true);
+    const allMPWarns    = getAllMPWarns(target.id);
+    const allMPStrikes  = getActiveMPStrikes(target.id);
+    const allSrvWarns   = getAllSrvWarns(target.id);
+    const allChatStrikes = getAllChatStrikes(target.id);
+    const now = Date.now();
+    const fmtDate = (ts: string) => new Date(ts).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+
+    const parts: string[] = [`**📋 Full audit log for ${target.tag}**`];
+
+    // MP warns
+    if (allMPWarns.length) {
+      const lines = allMPWarns.sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()).map((w) => {
+        const active = now - new Date(w.timestamp).getTime() < MP_WARN_TTL_MS;
+        return `  ${fmtDate(w.timestamp)} — ${w.reason} [by ${w.issuedBy}]${active ? " ✅" : " *(expired)*"}`;
+      });
+      parts.push(`\n**MP Warns (${allMPWarns.length} total):**\n${lines.join("\n")}`);
+    }
+
+    // MP strikes
+    if (allMPStrikes.length) {
+      const lines = allMPStrikes.sort((a, b) => a.strikeNumber - b.strikeNumber).map((s) =>
+        `  Strike ${s.strikeNumber} — ${s.reason} — ${fmtDate(s.timestamp)} [by ${s.issuedBy}]`);
+      parts.push(`\n**MP Strikes (${allMPStrikes.length} active):**\n${lines.join("\n")}`);
+    }
+
+    // Server warns
+    if (allSrvWarns.length) {
+      const lines = allSrvWarns.sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()).map((w) => {
+        const active = now - new Date(w.timestamp).getTime() < SRV_WARN_TTL_MS;
+        return `  ${fmtDate(w.timestamp)} — ${w.reason} [by ${w.issuedBy}]${active ? " ✅" : " *(expired)*"}`;
+      });
+      parts.push(`\n**Server Warns (${allSrvWarns.length} total):**\n${lines.join("\n")}`);
+    }
+
+    // Chat strikes
+    if (allChatStrikes.length) {
+      const lines = allChatStrikes.sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()).map((s) => {
+        const active = now - new Date(s.timestamp).getTime() < CHAT_STRIKE_TTL_MS;
+        return `  ${fmtDate(s.timestamp)} — ${s.reason}${active ? " ✅" : " *(expired)*"}`;
+      });
+      parts.push(`\n**Chat Strikes (${allChatStrikes.length} total):**\n${lines.join("\n")}`);
+    }
+
+    if (parts.length === 1) parts.push("\nNo records found.");
+    await interaction.reply({ content: parts.join("\n"), ephemeral: true });
+
+  // ── MP Strike config ──────────────────────────────────────────────────────
+  } else if (commandName === "setstrikeconfig") {
+    const strikeNum = interaction.options.getInteger("strike", true) as 1 | 2 | 3;
+    const role    = interaction.options.getRole("role", true);
+    const channel = interaction.options.getChannel("channel", true);
+    const cfg = loadConfig();
+    cfg.strikePings[strikeNum - 1] = { roleId: role.id, channelId: channel.id };
+    saveConfig(cfg);
+    await interaction.reply({ content: `✅ Strike **#${strikeNum}** will ping <@&${role.id}> in <#${channel.id}>.`, ephemeral: true });
+
+  } else if (commandName === "setstrikeissuer") {
+    const role = interaction.options.getRole("role", true), cfg = loadConfig();
+    cfg.mpStrikeIssuerRoleId = role.id; saveConfig(cfg);
+    await interaction.reply({ content: `✅ <@&${role.id}> can now manually issue MP strikes with \`/addstrike\`.`, ephemeral: true });
+
+  // ── Server warn commands ──────────────────────────────────────────────────
+  } else if (commandName === "serverwarn") {
+    const target    = interaction.options.getUser("user", true);
+    const reason    = interaction.options.getString("reason", true);
+    const messageId = interaction.options.getString("message_id") ?? null;
+    const guild     = interaction.guild;
+    if (!guild) { await interaction.reply({ content: "❌ Must be used in a server.", ephemeral: true }); return; }
+    await interaction.deferReply({ ephemeral: true });
+
+    // Optionally delete the offending message
+    if (messageId && interaction.channel?.isTextBased()) {
+      try {
+        const msg = await (interaction.channel as TextChannel).messages.fetch(messageId);
+        await msg.delete();
+      } catch { /* Message not found or already deleted */ }
+    }
+
+    const result = await issueSrvWarn(guild, target.id, target.tag, reason, interaction.user.tag, messageId);
+    const cfg = loadConfig();
+
+    // DM the user
+    try {
+      let dm = `⚠️ You received a server warning in **${guild.name}**.\n**Reason:** ${reason}\n**Issued by:** ${interaction.user.tag}\n\nActive server warns this week: **${result.activeCount}** / **${cfg.serverWarnThreshold}**`;
+      if (result.tempMuteApplied) dm += `\n\n🔇 You have been muted in ${cfg.muteChannelIds.length} channel${cfg.muteChannelIds.length !== 1 ? "s" : ""} for **${result.tempMuteApplied}**.`;
+      if (result.chatStrikeIssued) dm += `\n📛 A **chat strike** has been added to your record.`;
+      dm += "\nServer warns reset after 7 days.";
+      await target.send(dm);
+    } catch { /* DMs closed */ }
+
+    const lines = [
+      `⚠️ **${target.tag}** received a server warn — *${reason}*`,
+      `Active warns this week: **${result.activeCount}** / **${cfg.serverWarnThreshold}**`,
+    ];
+    if (result.tempMuteApplied) lines.push(`🔇 **${result.tempMuteApplied} temp-mute applied** across ${cfg.muteChannelIds.length} channel(s).`);
+    if (result.chatStrikeIssued) lines.push(`📛 Chat strike auto-issued.`);
+    if (messageId) lines.push(`🗑️ Message deleted (if it existed).`);
+    await interaction.editReply(lines.join("\n"));
+
+  } else if (commandName === "serverwarns") {
+    const target = interaction.options.getUser("user", true);
+    const activeWarns   = getActiveSrvWarns(target.id);
+    const activeChatStr = getActiveChatStrikes(target.id);
+    const cfg = loadConfig();
+    const parts = [`**${target.tag}** — server warn system`];
+    if (activeWarns.length) {
+      const lines = activeWarns.map((w, i) => {
+        const date = new Date(w.timestamp).toLocaleDateString("en-GB", { day: "2-digit", month: "short" });
+        const daysLeft = Math.ceil((SRV_WARN_TTL_MS - (Date.now() - new Date(w.timestamp).getTime())) / 86_400_000);
+        return `  **${i + 1}.** ${w.reason} — by ${w.issuedBy} on ${date} (${daysLeft}d left)`;
+      });
+      parts.push(`\n**Active server warns (${activeWarns.length}/${cfg.serverWarnThreshold} before mute):**\n${lines.join("\n")}`);
+    } else parts.push("\nNo active server warns.");
+    if (activeChatStr.length) {
+      const lines = activeChatStr.map((s, i) => {
+        const date = new Date(s.timestamp).toLocaleDateString("en-GB", { day: "2-digit", month: "short" });
+        return `  **${i + 1}.** ${s.reason} — ${date}`;
+      });
+      parts.push(`\n**Active chat strikes (${activeChatStr.length}):**\n${lines.join("\n")}`);
+    }
+    await interaction.reply({ content: parts.join("\n"), ephemeral: true });
+
+  } else if (commandName === "removechatstrike") {
+    const target = interaction.options.getUser("user", true), removed = removeLatestChatStrike(target.id);
+    await interaction.reply({ content: removed ? `✅ Removed chat strike from **${target.tag}**: *${removed.reason}*` : `**${target.tag}** has no chat strikes.`, ephemeral: true });
+
+  // ── Mute channel config ───────────────────────────────────────────────────
+  } else if (commandName === "addmutechannel") {
+    const ch = interaction.options.getChannel("channel", true), cfg = loadConfig();
+    if (cfg.muteChannelIds.includes(ch.id)) { await interaction.reply({ content: `<#${ch.id}> is already in the mute list.`, ephemeral: true }); return; }
+    cfg.muteChannelIds.push(ch.id); saveConfig(cfg);
+    await interaction.reply({ content: `✅ <#${ch.id}> added to mute list.`, ephemeral: true });
+
+  } else if (commandName === "removemutechannel") {
+    const ch = interaction.options.getChannel("channel", true), cfg = loadConfig();
+    const updated = cfg.muteChannelIds.filter((id) => id !== ch.id);
+    if (updated.length === cfg.muteChannelIds.length) { await interaction.reply({ content: `<#${ch.id}> wasn't in the mute list.`, ephemeral: true }); return; }
+    cfg.muteChannelIds = updated; saveConfig(cfg);
+    await interaction.reply({ content: `✅ <#${ch.id}> removed from mute list.`, ephemeral: true });
+
+  } else if (commandName === "listmutechannels") {
+    const cfg = loadConfig();
+    await interaction.reply({
+      content: cfg.muteChannelIds.length
+        ? `**Temp-mute channels (${cfg.muteChannelIds.length}) — threshold: ${cfg.serverWarnThreshold} warns:**\n${cfg.muteChannelIds.map((id) => `<#${id}>`).join("\n")}`
+        : "No mute channels configured. Use `/addmutechannel`.",
+      ephemeral: true,
+    });
+
+  } else if (commandName === "setwarnthreshold") {
+    const count = interaction.options.getInteger("count", true), cfg = loadConfig();
+    cfg.serverWarnThreshold = count; saveConfig(cfg);
+    await interaction.reply({ content: `✅ Users will be temp-muted after **${count}** server warn${count !== 1 ? "s" : ""} in one week.`, ephemeral: true });
+
+  } else if (commandName === "setchatmod") {
+    const role = interaction.options.getRole("role", true), channel = interaction.options.getChannel("channel", true);
+    const cfg = loadConfig(); cfg.chatModRoleId = role.id; cfg.chatAlertChannelId = channel.id; saveConfig(cfg);
+    await interaction.reply({ content: `✅ 24hr mutes will ping <@&${role.id}> in <#${channel.id}>.`, ephemeral: true });
+
+  // ── Announce ──────────────────────────────────────────────────────────────
+  } else if (commandName === "announce") {
+    const modal = new ModalBuilder().setCustomId("announce_modal").setTitle("Announce to All Channels");
+    modal.addComponents(new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
+      new TextInputBuilder().setCustomId("announce_text").setLabel("Message").setStyle(TextInputStyle.Paragraph).setMaxLength(2000).setRequired(true),
+    ));
+    await interaction.showModal(modal);
   }
 });
 

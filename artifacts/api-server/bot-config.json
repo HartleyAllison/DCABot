@@ -4,7 +4,9 @@
     "06:00",
     "18:00"
   ],
-  "lastPostedDates": {},
+  "lastPostedDates": {
+    "06:00": "2026-06-12"
+  },
   "mpAlertRoleId": null,
   "mpAlertChannelId": null
 }

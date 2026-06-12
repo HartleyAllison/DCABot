@@ -9,6 +9,7 @@ import {
   TextInputBuilder,
   TextInputStyle,
   ActionRowBuilder,
+  EmbedBuilder,
   PermissionsBitField,
   type Interaction,
   type TextChannel,
@@ -615,6 +616,12 @@ const commands = [
     .setDescription("Set the role + channel to ping when a 24-hour mute is applied")
     .addRoleOption((o) => o.setName("role").setDescription("Chat mod role to ping").setRequired(true))
     .addChannelOption((o) => o.setName("channel").setDescription("Channel to post the alert in").setRequired(true)),
+
+  // ── Webhook embed ──
+  new SlashCommandBuilder().setName("sendwebhook")
+    .setDescription("Send a customisable embed message to a channel (can be pinned)")
+    .addChannelOption((o) => o.setName("channel").setDescription("Channel to post the embed in").setRequired(true))
+    .addBooleanOption((o) => o.setName("pin").setDescription("Auto-pin the message after sending? (default: false)").setRequired(false)),
 ].map((cmd) => cmd.toJSON());
 
 // ─── Client ───────────────────────────────────────────────────────────────────
@@ -653,6 +660,44 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
       await interaction.deferReply({ ephemeral: true });
       await postToChannels(interaction.fields.getTextInputValue("announce_text"));
       await interaction.editReply("✅ Announcement sent to all channels!");
+
+    } else if (interaction.customId.startsWith("webhook_modal:")) {
+      const [, channelId, pinStr] = interaction.customId.split(":");
+      const shouldPin = pinStr === "true";
+      await interaction.deferReply({ ephemeral: true });
+
+      const title       = interaction.fields.getTextInputValue("title").trim();
+      const description = interaction.fields.getTextInputValue("description").trim();
+      const colorRaw    = interaction.fields.getTextInputValue("color").trim();
+      const footer      = interaction.fields.getTextInputValue("footer").trim();
+      const imageUrl    = interaction.fields.getTextInputValue("image").trim();
+
+      // Parse hex colour — fall back to Discord blurple if invalid/empty
+      let colorInt = 0x5865F2;
+      if (colorRaw) {
+        const hex = colorRaw.replace(/^#/, "");
+        const parsed = parseInt(hex, 16);
+        if (!isNaN(parsed)) colorInt = parsed;
+      }
+
+      const embed = new EmbedBuilder().setTitle(title).setDescription(description).setColor(colorInt);
+      if (footer)   embed.setFooter({ text: footer });
+      if (imageUrl) embed.setImage(imageUrl);
+      embed.setTimestamp();
+
+      try {
+        const ch = await client.channels.fetch(channelId!);
+        if (!ch?.isTextBased()) { await interaction.editReply("❌ That channel isn't a text channel."); return; }
+        const sent = await (ch as TextChannel).send({ embeds: [embed] });
+        if (shouldPin) {
+          try { await sent.pin(); } catch { /* bot may lack Pin Messages permission */ }
+        }
+        logger.info({ channelId, pinned: shouldPin }, "Webhook embed sent");
+        await interaction.editReply(`✅ Embed posted in <#${channelId}>` + (shouldPin ? " and pinned." : "."));
+      } catch (err) {
+        logger.error({ err, channelId }, "Failed to send webhook embed");
+        await interaction.editReply("❌ Failed to post — check the bot has permission to send messages in that channel.");
+      }
 
     } else if (interaction.customId === "log_modal") {
       const host      = interaction.fields.getTextInputValue("host").trim();
@@ -1118,6 +1163,33 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
     modal.addComponents(new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
       new TextInputBuilder().setCustomId("announce_text").setLabel("Message").setStyle(TextInputStyle.Paragraph).setMaxLength(2000).setRequired(true),
     ));
+    await interaction.showModal(modal);
+
+  // ── Send webhook embed ────────────────────────────────────────────────────
+  } else if (commandName === "sendwebhook") {
+    const targetChannel = interaction.options.getChannel("channel", true);
+    const shouldPin     = interaction.options.getBoolean("pin") ?? false;
+    // Store target channel + pin preference in the customId so modal submit can use them
+    const modal = new ModalBuilder()
+      .setCustomId(`webhook_modal:${targetChannel.id}:${shouldPin}`)
+      .setTitle("Customise Embed");
+    modal.addComponents(
+      new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
+        new TextInputBuilder().setCustomId("title").setLabel("Title").setStyle(TextInputStyle.Short).setMaxLength(256).setRequired(true),
+      ),
+      new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
+        new TextInputBuilder().setCustomId("description").setLabel("Description / body text").setStyle(TextInputStyle.Paragraph).setMaxLength(4000).setRequired(true),
+      ),
+      new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
+        new TextInputBuilder().setCustomId("color").setLabel("Colour (hex, e.g. #FF0000) — leave blank for default").setStyle(TextInputStyle.Short).setRequired(false).setPlaceholder("#5865F2"),
+      ),
+      new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
+        new TextInputBuilder().setCustomId("footer").setLabel("Footer text — leave blank to omit").setStyle(TextInputStyle.Short).setMaxLength(2048).setRequired(false),
+      ),
+      new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
+        new TextInputBuilder().setCustomId("image").setLabel("Image URL — leave blank to omit").setStyle(TextInputStyle.Short).setRequired(false),
+      ),
+    );
     await interaction.showModal(modal);
   }
 });

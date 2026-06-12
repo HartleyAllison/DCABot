@@ -59,6 +59,7 @@ const SRV_WARNS_FILE    = resolve("./server-warnings.json");
 const CHAT_STRIKES_FILE = resolve("./chat-strikes.json");
 const TEMP_MUTES_FILE   = resolve("./temp-mutes.json");
 const PANELS_FILE       = resolve("./panels.json");
+const FILTER_FILE       = resolve("./filter-words.json");
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 interface StrikePingConfig {
@@ -307,6 +308,67 @@ function removeLatestChatStrike(userId: string): ChatStrike | null {
   if (!idx.length) return null;
   const removed = idx[0]!.s;
   all.splice(idx[0]!.i, 1); saveChatStrikes(all); return removed;
+}
+
+// ─── Filter word system ───────────────────────────────────────────────────────
+// Baseline list — hardcoded slurs that are always active regardless of custom list
+const BASELINE_SLURS: string[] = [
+  "nigger","nigga","nigg","niga","negro","negroid",
+  "chink","coon","kike","spic","spick","wetback","beaner",
+  "gook","jap","zipperhead","slant","towelhead","raghead","sandnigger",
+  "cracker","honky","whitey",
+  "faggot","fag","dyke","tranny","shemale","trannies",
+  "retard","retarded","mongoloid","cripple",
+  "cholo","halfbreed","mulatto","porch monkey","tar baby","jungle bunny",
+  "abo","boong","guido","wop","dago","kraut","gypsy","gypo",
+];
+
+function loadFilterWords(): string[] {
+  if (existsSync(FILTER_FILE)) return JSON.parse(readFileSync(FILTER_FILE, "utf-8"));
+  writeFileSync(FILTER_FILE, JSON.stringify([], null, 2), "utf-8");
+  return [];
+}
+function saveFilterWords(words: string[]) { writeFileSync(FILTER_FILE, JSON.stringify(words, null, 2), "utf-8"); }
+function addFilterWord(word: string): boolean {
+  const all = loadFilterWords();
+  const w = word.toLowerCase().trim();
+  if (all.includes(w)) return false;
+  all.push(w); saveFilterWords(all); return true;
+}
+function removeFilterWord(word: string): boolean {
+  const all = loadFilterWords();
+  const w = word.toLowerCase().trim();
+  const next = all.filter((x) => x !== w);
+  if (next.length === all.length) return false;
+  saveFilterWords(next); return true;
+}
+function allFilterWords(): string[] {
+  const custom = loadFilterWords();
+  return [...new Set([...BASELINE_SLURS, ...custom])];
+}
+
+// Normalize text to catch basic evasion (leet speak, punctuation gaps, repeated chars)
+function normalizeText(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[@4]/g, "a")
+    .replace(/[3]/g, "e")
+    .replace(/[1!|]/g, "i")
+    .replace(/[0]/g, "o")
+    .replace(/[5$]/g, "s")
+    .replace(/[7]/g, "t")
+    .replace(/[vv]/g, "w")  // vv → w
+    .replace(/ph/g, "f")
+    .replace(/[^a-z]/g, ""); // strip everything non-alpha so "n-i-g-g-e-r" → "nigger"
+}
+
+function detectFilteredWord(text: string): string | null {
+  const norm = normalizeText(text);
+  for (const word of allFilterWords()) {
+    const normWord = normalizeText(word);
+    if (norm.includes(normWord)) return word;
+  }
+  return null;
 }
 
 // ─── Panel helpers ────────────────────────────────────────────────────────────
@@ -652,6 +714,16 @@ const commands = [
     .addChannelOption((o) => o.setName("channel").setDescription("Channel to post the embed in").setRequired(true))
     .addBooleanOption((o) => o.setName("pin").setDescription("Auto-pin the message after sending? (default: false)").setRequired(false)),
 
+  // ── Filter word management ──
+  new SlashCommandBuilder().setName("addfilter")
+    .setDescription("Add a word or phrase to the auto-delete filter")
+    .addStringOption((o) => o.setName("word").setDescription("Word or phrase to filter").setRequired(true)),
+  new SlashCommandBuilder().setName("removefilter")
+    .setDescription("Remove a custom word from the filter (baseline slurs cannot be removed)")
+    .addStringOption((o) => o.setName("word").setDescription("Word or phrase to remove").setRequired(true)),
+  new SlashCommandBuilder().setName("listfilter")
+    .setDescription("Show all active filter words (baseline + custom)"),
+
   // ── Button panel ──
   new SlashCommandBuilder().setName("sendpanel")
     .setDescription("Send an embed with clickable buttons — each button reveals hidden text ephemerally")
@@ -661,7 +733,11 @@ const commands = [
 
 // ─── Client ───────────────────────────────────────────────────────────────────
 const client = new Client({
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages],
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent, // privileged — must be enabled in Dev Portal
+  ],
 });
 
 client.once(Events.ClientReady, async (c) => {
@@ -1345,7 +1421,64 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
       ),
     );
     await interaction.showModal(modal);
+
+  // ── Filter word management commands ───────────────────────────────────────
+  } else if (commandName === "addfilter") {
+    if (!hasChatModPerms(interaction)) { await interaction.reply({ content: "❌ Chat Mod role required.", ephemeral: true }); return; }
+    const word = interaction.options.getString("word", true).toLowerCase().trim();
+    const added = addFilterWord(word);
+    await interaction.reply({ content: added ? `✅ **"${word}"** added to the filter. Messages containing it will now be auto-deleted.` : `ℹ️ **"${word}"** is already in the filter.`, ephemeral: true });
+
+  } else if (commandName === "removefilter") {
+    if (!hasChatModPerms(interaction)) { await interaction.reply({ content: "❌ Chat Mod role required.", ephemeral: true }); return; }
+    const word = interaction.options.getString("word", true).toLowerCase().trim();
+    if (BASELINE_SLURS.includes(word)) { await interaction.reply({ content: `❌ **"${word}"** is in the baseline slur list and cannot be removed.`, ephemeral: true }); return; }
+    const removed = removeFilterWord(word);
+    await interaction.reply({ content: removed ? `✅ **"${word}"** removed from the custom filter.` : `ℹ️ **"${word}"** wasn't in the custom filter list.`, ephemeral: true });
+
+  } else if (commandName === "listfilter") {
+    if (!hasChatModPerms(interaction)) { await interaction.reply({ content: "❌ Chat Mod role required.", ephemeral: true }); return; }
+    const custom = loadFilterWords();
+    const baselineCount = BASELINE_SLURS.length;
+    const lines = [
+      `**🔍 Active filter — ${baselineCount + custom.length} words total**`,
+      `• **Baseline (${baselineCount}):** ${baselineCount} racial slurs & derogatory terms (hardcoded, always active)`,
+      `• **Custom (${custom.length}):** ${custom.length > 0 ? custom.map((w) => `\`${w}\``).join(", ") : "None added yet"}`,
+      "",
+      "Use `/addfilter` or `/removefilter` to manage the custom list.",
+    ];
+    await interaction.reply({ content: lines.join("\n"), ephemeral: true });
   }
+});
+
+// ─── Message filter — auto-delete + auto server warn ─────────────────────────
+client.on(Events.MessageCreate, async (message) => {
+  if (message.author.bot) return;                    // ignore bots
+  if (!message.guild)      return;                   // DMs only if in guild
+  if (!message.content)    return;                   // no content to check
+
+  const matched = detectFilteredWord(message.content);
+  if (!matched) return;
+
+  // Delete the offending message
+  try { await message.delete(); } catch { /* already deleted / no perms */ }
+
+  // Issue an automatic server warn
+  const userId   = message.author.id;
+  const username = message.author.tag;
+  const reason   = `Filtered word detected (auto-moderation)`;
+
+  const result = await issueSrvWarn(message.guild, userId, username, reason, "auto", message.id);
+
+  // DM the user
+  try {
+    let dm = `🚫 Your message in **${message.guild.name}** was removed — it contained a filtered word.\n**Reason:** ${reason}`;
+    if (result.chatStrikeIssued) dm += `\n\n⚠️ This also triggered a **chat strike**.`;
+    if (result.tempMuteApplied) dm += `\n🔇 You have been temporarily muted in moderated channels (${result.tempMuteApplied}).`;
+    await message.author.send(dm);
+  } catch { /* DMs closed */ }
+
+  logger.info({ userId, username, matched, guildId: message.guild.id }, "Auto-filter: deleted message + issued server warn");
 });
 
 export function startBot(): void {

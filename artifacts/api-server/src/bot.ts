@@ -661,6 +661,8 @@ const commands = [
     .addStringOption((o) => o.setName("reason").setDescription("Reason").setRequired(true)),
   new SlashCommandBuilder().setName("warns").setDescription("View a user's MP warns and strikes")
     .addUserOption((o) => o.setName("user").setDescription("User to check").setRequired(true)),
+  new SlashCommandBuilder().setName("viewwarns").setDescription("Full moderation summary — MP warns, server warns, chat strikes and active mutes")
+    .addUserOption((o) => o.setName("user").setDescription("User to look up").setRequired(true)),
   new SlashCommandBuilder().setName("removewarn").setDescription("Remove the most recent MP warn from a user")
     .addUserOption((o) => o.setName("user").setDescription("User").setRequired(true)),
   new SlashCommandBuilder().setName("clearwarns").setDescription("Remove ALL MP warns from a user")
@@ -1156,6 +1158,71 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
     if (strikeLines.length) parts.push(`\n**MP Strikes:**\n${strikeLines.join("\n")}`);
     if (!warnLines.length && !strikeLines.length) parts.push("\nNo active warns or strikes.");
     await interaction.reply({ content: parts.join("\n"), ephemeral: true });
+
+  } else if (commandName === "viewwarns") {
+    if (!hasChatModPerms(interaction)) { await interaction.reply({ content: "❌ Chat Mod role required.", ephemeral: true }); return; }
+    const target = interaction.options.getUser("user", true);
+    const uid = target.id;
+
+    // MP system
+    const mpWarns   = getActiveMPWarns(uid);
+    const mpStrikes = getActiveMPStrikes(uid);
+    const inPunishment = isInMPPunishment(uid);
+
+    // Server / chat system
+    const srvWarns    = getActiveSrvWarns(uid);
+    const chatStrikes = getActiveChatStrikes(uid);
+
+    // Active temp mute (first unexpired entry for this user)
+    const activeMute = loadTempMutes().find(
+      (m) => m.userId === uid && new Date(m.expiresAt).getTime() > Date.now(),
+    ) ?? null;
+
+    const fmt = (ts: string) =>
+      new Date(ts).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+    const daysLeft = (ts: string) =>
+      Math.ceil((7 * 86_400_000 - (Date.now() - new Date(ts).getTime())) / 86_400_000);
+
+    const embed = new EmbedBuilder()
+      .setTitle(`📋 Mod Summary — ${target.tag}`)
+      .setColor(inPunishment ? 0xFF0000 : activeMute ? 0xFF8800 : chatStrikes.length ? 0xFFAA00 : 0x5865F2)
+      .setThumbnail(target.displayAvatarURL())
+      .setTimestamp()
+      .setFooter({ text: `User ID: ${uid}` });
+
+    // ── MP section ──
+    const mpWarnText = mpWarns.length
+      ? mpWarns.map((w, i) => `**W${i + 1}.** ${w.reason}\n> by ${w.issuedBy} · ${fmt(w.timestamp)} · expires ${daysLeft(w.timestamp)}d`).join("\n")
+      : "*None this week*";
+    const mpStrikeText = mpStrikes.length
+      ? mpStrikes.sort((a, b) => a.strikeNumber - b.strikeNumber).map((s) => `**Strike ${s.strikeNumber}.** ${s.reason} — ${fmt(s.timestamp)}`).join("\n")
+      : "*None*";
+
+    embed.addFields(
+      { name: `⚠️ MP Warns (${mpWarns.length}/week)${inPunishment ? " — 🔴 IN PUNISHMENT" : ""}`, value: mpWarnText },
+      { name: `🚨 MP Strikes (${mpStrikes.length})`, value: mpStrikeText },
+    );
+
+    // ── Server / chat section ──
+    const srvWarnText = srvWarns.length
+      ? srvWarns.map((w, i) => `**W${i + 1}.** ${w.reason}\n> by ${w.issuedBy} · ${fmt(w.timestamp)} · expires ${daysLeft(w.timestamp)}d`).join("\n")
+      : "*None this week*";
+    const chatStrikeText = chatStrikes.length
+      ? chatStrikes.map((s, i) => `**Strike ${i + 1}.** ${s.reason} — ${fmt(s.timestamp)}`).join("\n")
+      : "*None*";
+
+    embed.addFields(
+      { name: `🔇 Server Warns (${srvWarns.length})`, value: srvWarnText },
+      { name: `💬 Chat Strikes (${chatStrikes.length})`, value: chatStrikeText },
+    );
+
+    // ── Active mute ──
+    const muteText = activeMute
+      ? `**${activeMute.muteType} mute** — expires <t:${Math.floor(new Date(activeMute.expiresAt).getTime() / 1000)}:R>\nReason: ${activeMute.reason}`
+      : "*Not currently muted*";
+    embed.addFields({ name: "🔕 Active Temp Mute", value: muteText });
+
+    await interaction.reply({ embeds: [embed], ephemeral: true });
 
   } else if (commandName === "removewarn") {
     const target = interaction.options.getUser("user", true), removed = removeLatestMPWarn(target.id);

@@ -10,11 +10,15 @@ import {
   TextInputStyle,
   ActionRowBuilder,
   EmbedBuilder,
+  ButtonBuilder,
+  ButtonStyle,
   PermissionsBitField,
   type Interaction,
   type TextChannel,
   type Guild,
+  type ButtonInteraction,
   type ModalActionRowComponentBuilder,
+  type MessageActionRowComponentBuilder,
 } from "discord.js";
 import { logger } from "./lib/logger";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
@@ -54,6 +58,7 @@ const MP_STRIKES_FILE   = resolve("./mp-strikes.json");
 const SRV_WARNS_FILE    = resolve("./server-warnings.json");
 const CHAT_STRIKES_FILE = resolve("./chat-strikes.json");
 const TEMP_MUTES_FILE   = resolve("./temp-mutes.json");
+const PANELS_FILE       = resolve("./panels.json");
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 interface StrikePingConfig {
@@ -137,6 +142,19 @@ interface TempMute {
   muteType: "6h" | "24h";
   expiresAt: string; // ISO timestamp
   reason: string;
+}
+
+interface PanelButton {
+  label: string;
+  content: string; // shown ephemerally when clicked
+}
+
+interface Panel {
+  id: string;          // short unique ID embedded in button customIds
+  channelId: string;
+  messageId: string;
+  buttons: PanelButton[];
+  createdAt: string;
 }
 
 const MP_WARN_TTL_MS  = 7 * 24 * 60 * 60 * 1000;
@@ -289,6 +307,17 @@ function removeLatestChatStrike(userId: string): ChatStrike | null {
   if (!idx.length) return null;
   const removed = idx[0]!.s;
   all.splice(idx[0]!.i, 1); saveChatStrikes(all); return removed;
+}
+
+// ─── Panel helpers ────────────────────────────────────────────────────────────
+function loadPanels(): Panel[] {
+  if (existsSync(PANELS_FILE)) return JSON.parse(readFileSync(PANELS_FILE, "utf-8")); return [];
+}
+function savePanels(p: Panel[]) { writeFileSync(PANELS_FILE, JSON.stringify(p, null, 2), "utf-8"); }
+function getPanel(id: string): Panel | undefined { return loadPanels().find((p) => p.id === id); }
+function upsertPanel(panel: Panel): void {
+  const all = loadPanels().filter((p) => p.id !== panel.id);
+  all.push(panel); savePanels(all);
 }
 
 // ─── Temp Mute persistence ────────────────────────────────────────────────────
@@ -622,6 +651,12 @@ const commands = [
     .setDescription("Send a customisable embed message to a channel (can be pinned)")
     .addChannelOption((o) => o.setName("channel").setDescription("Channel to post the embed in").setRequired(true))
     .addBooleanOption((o) => o.setName("pin").setDescription("Auto-pin the message after sending? (default: false)").setRequired(false)),
+
+  // ── Button panel ──
+  new SlashCommandBuilder().setName("sendpanel")
+    .setDescription("Send an embed with clickable buttons — each button reveals hidden text ephemerally")
+    .addChannelOption((o) => o.setName("channel").setDescription("Channel to post the panel in").setRequired(true))
+    .addBooleanOption((o) => o.setName("pin").setDescription("Auto-pin the panel? (default: false)").setRequired(false)),
 ].map((cmd) => cmd.toJSON());
 
 // ─── Client ───────────────────────────────────────────────────────────────────
@@ -648,6 +683,27 @@ client.once(Events.ClientReady, async (c) => {
 
 // ─── Interaction handler ──────────────────────────────────────────────────────
 client.on(Events.InteractionCreate, async (interaction: Interaction) => {
+  // ── Button clicks ─────────────────────────────────────────────────────────
+  if (interaction.isButton()) {
+    const btn = interaction as ButtonInteraction;
+    if (btn.customId.startsWith("panel_btn:")) {
+      const parts   = btn.customId.split(":");
+      const panelId = parts[1]!;
+      const btnIdx  = parseInt(parts[2]!, 10);
+      const panel   = getPanel(panelId);
+      if (!panel) {
+        await btn.reply({ content: "❌ This panel's data was lost (bot may have been reset). Ask a mod to recreate it.", ephemeral: true });
+        return;
+      }
+      const button = panel.buttons[btnIdx];
+      if (!button) {
+        await btn.reply({ content: "❌ Button not found.", ephemeral: true }); return;
+      }
+      await btn.reply({ content: button.content, ephemeral: true });
+    }
+    return;
+  }
+
   if (!interaction.isChatInputCommand()) {
     if (!interaction.isModalSubmit()) return;
 
@@ -696,6 +752,75 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
         await interaction.editReply(`✅ Embed posted in <#${channelId}>` + (shouldPin ? " and pinned." : "."));
       } catch (err) {
         logger.error({ err, channelId }, "Failed to send webhook embed");
+        await interaction.editReply("❌ Failed to post — check the bot has permission to send messages in that channel.");
+      }
+
+    } else if (interaction.customId.startsWith("panel_modal:")) {
+      const [, channelId, pinStr] = interaction.customId.split(":");
+      const shouldPin = pinStr === "true";
+      await interaction.deferReply({ ephemeral: true });
+
+      const title       = interaction.fields.getTextInputValue("title").trim();
+      const description = interaction.fields.getTextInputValue("description").trim();
+      const colorRaw    = interaction.fields.getTextInputValue("color").trim();
+      const buttonsRaw  = interaction.fields.getTextInputValue("buttons").trim();
+
+      // Parse colour
+      let colorInt = 0x5865F2;
+      if (colorRaw) {
+        const parsed = parseInt(colorRaw.replace(/^#/, ""), 16);
+        if (!isNaN(parsed)) colorInt = parsed;
+      }
+
+      // Parse buttons — each line is "Label | Content"
+      const parsedButtons: PanelButton[] = buttonsRaw
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line.includes("|"))
+        .slice(0, 5) // Discord allows max 5 buttons per row
+        .map((line) => {
+          const sep = line.indexOf("|");
+          return {
+            label: line.slice(0, sep).trim().slice(0, 80),   // button label max 80 chars
+            content: line.slice(sep + 1).trim(),
+          };
+        })
+        .filter((b) => b.label.length > 0 && b.content.length > 0);
+
+      if (!parsedButtons.length) {
+        await interaction.editReply("❌ No valid buttons found. Format each line as `Button Label | Text shown when clicked`.");
+        return;
+      }
+
+      const panelId = `p${Date.now().toString(36)}`;
+
+      const embed = new EmbedBuilder().setTitle(title).setDescription(description).setColor(colorInt).setTimestamp();
+
+      // Build button row — customId encodes panelId + button index
+      const buttonRow = new ActionRowBuilder<MessageActionRowComponentBuilder>().addComponents(
+        ...parsedButtons.map((btn, i) =>
+          new ButtonBuilder()
+            .setCustomId(`panel_btn:${panelId}:${i}`)
+            .setLabel(btn.label)
+            .setStyle(ButtonStyle.Secondary),
+        ),
+      );
+
+      try {
+        const ch = await client.channels.fetch(channelId!);
+        if (!ch?.isTextBased()) { await interaction.editReply("❌ That channel isn't a text channel."); return; }
+        const sent = await (ch as TextChannel).send({ embeds: [embed], components: [buttonRow] });
+
+        // Persist panel so button clicks can look up the content
+        upsertPanel({ id: panelId, channelId: channelId!, messageId: sent.id, buttons: parsedButtons, createdAt: new Date().toISOString() });
+
+        if (shouldPin) {
+          try { await sent.pin(); } catch { /* missing pin permission */ }
+        }
+        logger.info({ panelId, buttons: parsedButtons.length, channelId }, "Panel posted");
+        await interaction.editReply(`✅ Panel posted in <#${channelId}> with **${parsedButtons.length}** button${parsedButtons.length !== 1 ? "s" : ""}` + (shouldPin ? " and pinned." : "."));
+      } catch (err) {
+        logger.error({ err, channelId }, "Failed to post panel");
         await interaction.editReply("❌ Failed to post — check the bot has permission to send messages in that channel.");
       }
 
@@ -1163,6 +1288,35 @@ client.on(Events.InteractionCreate, async (interaction: Interaction) => {
     modal.addComponents(new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
       new TextInputBuilder().setCustomId("announce_text").setLabel("Message").setStyle(TextInputStyle.Paragraph).setMaxLength(2000).setRequired(true),
     ));
+    await interaction.showModal(modal);
+
+  // ── Send button panel ─────────────────────────────────────────────────────
+  } else if (commandName === "sendpanel") {
+    const targetChannel = interaction.options.getChannel("channel", true);
+    const shouldPin     = interaction.options.getBoolean("pin") ?? false;
+    const modal = new ModalBuilder()
+      .setCustomId(`panel_modal:${targetChannel.id}:${shouldPin}`)
+      .setTitle("Create Button Panel");
+    modal.addComponents(
+      new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
+        new TextInputBuilder().setCustomId("title").setLabel("Embed title").setStyle(TextInputStyle.Short).setMaxLength(256).setRequired(true),
+      ),
+      new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
+        new TextInputBuilder().setCustomId("description").setLabel("Embed description / body text").setStyle(TextInputStyle.Paragraph).setMaxLength(2000).setRequired(true),
+      ),
+      new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
+        new TextInputBuilder().setCustomId("color").setLabel("Colour (hex e.g. #FF0000) — blank = blurple").setStyle(TextInputStyle.Short).setRequired(false).setPlaceholder("#5865F2"),
+      ),
+      new ActionRowBuilder<ModalActionRowComponentBuilder>().addComponents(
+        new TextInputBuilder()
+          .setCustomId("buttons")
+          .setLabel("Buttons — one per line: Label | Text shown when clicked")
+          .setStyle(TextInputStyle.Paragraph)
+          .setMaxLength(4000)
+          .setRequired(true)
+          .setPlaceholder("Chain of Command | The chain of command is...\nRules | Rule 1: No teamkilling..."),
+      ),
+    );
     await interaction.showModal(modal);
 
   // ── Send webhook embed ────────────────────────────────────────────────────
